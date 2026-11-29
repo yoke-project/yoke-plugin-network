@@ -16,7 +16,7 @@ Every payload is JSON and states `schema`. A question takes `{}`, `network.acces
 or `eap`, and optionally `hidden`, `save_profile`, `device` and a `request_id` the steps on
 `network.status` carry.
 
-Every occurrence carries its facts as JSON in its detail — `line`, and the device, the network, the
+Every occurrence carries its sentence for a person as its line, and its facts as JSON in its detail — the device, the network, the
 command — which is what an interface client receives.
 
 **An interface that attaches late** subscribes to `network.status`, then asks it, and drops what the

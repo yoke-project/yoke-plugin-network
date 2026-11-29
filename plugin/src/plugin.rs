@@ -594,14 +594,14 @@ impl Net {
                     });
                     let line = format!("connected: {}", on.unwrap_or_default());
                     let detail = json!({
-                        "schema": SCHEMA, "line": line, "device": d.map(|d| d.name.clone()),
+                        "schema": SCHEMA, "device": d.map(|d| d.name.clone()),
                         "kind": d.map(|d| d.kind.as_str()), "ssid": d.and_then(|d| d.ssid.clone()),
                     });
                     first = first.and(u.report(CONNECTED, 10, &line, detail).await);
                 }
                 Some(false) => {
                     let line = "on no network";
-                    first = first.and(u.report(DISCONNECTED, 30, line, json!({ "schema": SCHEMA, "line": line })).await)
+                    first = first.and(u.report(DISCONNECTED, 30, line, json!({ "schema": SCHEMA })).await)
                 }
                 None => {}
             }
@@ -838,7 +838,7 @@ pub async fn handle(u: &impl Acts, event: &Event, net: &Net) -> Result<(), yoke_
                         Ok(line) => (line, 10, None),
                         Err(e) => (format!("{}: {}", code(&e), message(&e)), 50, Some(code(&e))),
                     };
-                    let detail = json!({ "schema": SCHEMA, "line": line, "command": c.r#type, "command_id": c.id, "failed": failed });
+                    let detail = json!({ "schema": SCHEMA, "command": c.r#type, "command_id": c.id, "failed": failed });
                     u.report(JOB_FINISHED, severity, &line, detail).await
                 }
             }

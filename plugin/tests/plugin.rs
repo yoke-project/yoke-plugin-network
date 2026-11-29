@@ -166,7 +166,7 @@ impl Acts for Core {
         self.push(format!("ack {outcome:?}: {line}"))
     }
     async fn report(&self, occurrence: &str, severity: u8, line: &str, detail: Value) -> Result<(), yoke_sdk::base::Error> {
-        assert_eq!(detail["line"], line, "the detail carries the line a client reads");
+        assert!(detail.get("line").is_none(), "the line is the occurrence's own, and the detail does not repeat it: {detail}");
         self.push(format!("report {occurrence} {severity}: {line}"))
     }
     async fn emit(&self, stream: &str, payload: Vec<u8>) -> Result<(), yoke_sdk::base::Error> {
@@ -175,7 +175,14 @@ impl Acts for Core {
 }
 
 fn question(r#type: &str, payload: &str) -> Event {
-    Event::Question(Question { id: "q-1".into(), r#type: r#type.into(), payload: payload.as_bytes().to_vec() })
+    Event::Question(Question {
+        id: "q-1".into(),
+        r#type: r#type.into(),
+        payload: payload.as_bytes().to_vec(),
+        asker: "channel:desktop".into(),
+        deadline: std::time::UNIX_EPOCH,
+        chain: "0".repeat(32),
+    })
 }
 
 fn command(r#type: &str, payload: &str) -> Event {
