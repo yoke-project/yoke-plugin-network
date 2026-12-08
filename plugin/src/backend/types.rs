@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Device {
     pub name:       String,
     pub mac:        String,
@@ -17,13 +17,34 @@ pub struct Device {
     pub gw:         Option<String>,
     pub dns:        Vec<String>,
     pub speed_mbps: Option<u32>,
+    /// The kernel driver, where the device states one.
+    pub driver:     Option<String>,
+    pub mtu:        Option<u32>,
+    /// The profile active on it: its name and uuid.
+    pub connection: Option<String>,
+    pub connection_uuid: Option<String>,
+    /// The manager may bring it up on its own.
+    pub autoconnect: bool,
+    /// The manager manages it.
+    pub managed:    bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceKind {
     Wifi,
     Ethernet,
     Loopback,
+    Bluetooth,
+    Modem,
+    Bridge,
+    Bond,
+    Vlan,
+    Tun,
+    Wireguard,
+    Vpn,
+    Veth,
+    WifiP2p,
+    #[default]
     Other,
 }
 
@@ -33,14 +54,25 @@ impl DeviceKind {
             DeviceKind::Wifi     => "wifi",
             DeviceKind::Ethernet => "ethernet",
             DeviceKind::Loopback => "loopback",
+            DeviceKind::Bluetooth => "bluetooth",
+            DeviceKind::Modem    => "modem",
+            DeviceKind::Bridge   => "bridge",
+            DeviceKind::Bond     => "bond",
+            DeviceKind::Vlan     => "vlan",
+            DeviceKind::Tun      => "tun",
+            DeviceKind::Wireguard => "wireguard",
+            DeviceKind::Vpn      => "vpn",
+            DeviceKind::Veth     => "veth",
+            DeviceKind::WifiP2p  => "wifi-p2p",
             DeviceKind::Other    => "other",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceState {
     Unmanaged,
+    #[default]
     Unavailable,
     Disconnected,
     Prepare,
@@ -119,6 +151,8 @@ pub struct Profile {
     pub security:       Option<ApSecurity>,
     pub autoconnect:    bool,
     pub last_used_unix: Option<i64>,
+    /// The device it is active on, where it is.
+    pub active_on:      Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +172,25 @@ pub struct ProfilePatch {
     pub eap:           Option<EapMaterial>,
     pub ipv4:          Option<Ipv4Config>,
     pub ipv6_disabled: Option<bool>,
+    /// The profile's name.
+    pub name:          Option<String>,
+    /// Among profiles that may connect on their own, the higher goes first.
+    pub autoconnect_priority: Option<i32>,
+    /// "yes", "no" or "unknown" (the manager guesses).
+    pub metered:       Option<String>,
+}
+
+/// The radios, and the networking as a whole, as the manager holds them.
+#[derive(Debug, Clone, Default)]
+pub struct Radios {
+    pub networking:     bool,
+    pub wifi:           bool,
+    /// The Wi-Fi's hardware switch: off, the radio cannot be turned on.
+    pub wifi_hardware:  bool,
+    pub wwan:           bool,
+    pub wwan_hardware:  bool,
+    /// "full", "limited", "portal", "none" or "unknown": what the manager found the host reaches.
+    pub connectivity:   String,
 }
 
 #[derive(Debug, Clone)]

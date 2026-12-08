@@ -19,6 +19,10 @@ commands:
   - id: network.profiles.update
   - id: network.profiles.forget
   - id: network.ethernet.apply
+  - id: network.radio.set
+  - id: network.device.connect
+  - id: network.device.disconnect
+  - id: network.profiles.deactivate
 queries:
   - id: network.status
   - id: network.devices
@@ -26,6 +30,8 @@ queries:
   - id: network.profiles
   - id: network.permissions
   - id: network.link
+  - id: network.radios
+  - id: network.profile
 occurrences:
   - id: network.connected
   - id: network.disconnected
@@ -49,6 +55,12 @@ capabilities:
   - name: query.network.link.answer
     governs:
       query: network.link
+  - name: query.network.radios.answer
+    governs:
+      query: network.radios
+  - name: query.network.profile.answer
+    governs:
+      query: network.profile
   - name: command.network.wifi.scan.accept
     governs:
       command: network.wifi.scan
@@ -76,6 +88,18 @@ capabilities:
   - name: command.network.ethernet.apply.accept
     governs:
       command: network.ethernet.apply
+  - name: command.network.radio.set.accept
+    governs:
+      command: network.radio.set
+  - name: command.network.device.connect.accept
+    governs:
+      command: network.device.connect
+  - name: command.network.device.disconnect.accept
+    governs:
+      command: network.device.disconnect
+  - name: command.network.profiles.deactivate.accept
+    governs:
+      command: network.profiles.deactivate
   - name: stream.network.status.publish
     governs:
       stream: network.status

@@ -135,6 +135,8 @@ impl NetworkBackend for ConnmanBackend {
                 gw: None,
                 dns: Vec::new(),
                 speed_mbps: None,
+                managed: true,
+                ..Default::default()
             });
         }
         Ok(out)
@@ -331,6 +333,7 @@ impl NetworkBackend for ConnmanBackend {
                 security: None,
                 autoconnect,
                 last_used_unix: None,
+                active_on: None,
             });
         }
         Ok(out)

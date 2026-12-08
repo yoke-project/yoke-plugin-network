@@ -27,6 +27,8 @@ fn device(name: &str, kind: DeviceKind, state: DeviceState, gw: Option<&str>) ->
         gw: gw.map(Into::into),
         dns: vec![],
         speed_mbps: None,
+        managed: true,
+        ..Default::default()
     }
 }
 
@@ -130,6 +132,31 @@ impl NetworkBackend for Fake {
     }
     async fn apply_ethernet(&self, _device: &str, _ipv4: Ipv4Config) -> Result<String, NetworkError> {
         Ok("uuid-2".into())
+    }
+    async fn radios(&self) -> Result<Radios, NetworkError> {
+        Ok(Radios { networking: true, wifi: true, wifi_hardware: true, connectivity: "full".into(), ..Default::default() })
+    }
+    async fn set_radio(&self, radio: &str, enabled: bool) -> Result<(), NetworkError> {
+        self.note(&format!("radio {radio} {enabled}"));
+        Ok(())
+    }
+    async fn connect_device(&self, device: &str) -> Result<(), NetworkError> {
+        self.note(&format!("up {device}"));
+        Ok(())
+    }
+    async fn disconnect_device(&self, device: &str) -> Result<(), NetworkError> {
+        self.note(&format!("down {device}"));
+        Ok(())
+    }
+    async fn deactivate_profile(&self, uuid: &str) -> Result<(), NetworkError> {
+        if uuid != "u-9" {
+            return Err(NetworkError::NotFound);
+        }
+        self.note(&format!("deactivate {uuid}"));
+        Ok(())
+    }
+    async fn profile_settings(&self, uuid: &str) -> Result<Value, NetworkError> {
+        Ok(serde_json::json!({ "connection": { "uuid": uuid, "id": "home", "autoconnect-priority": 5 } }))
     }
     fn subscribe_signals(&self) -> broadcast::Receiver<BackendEvent> {
         self.signals.subscribe()
@@ -434,4 +461,37 @@ async fn a_question_takes_no_field_it_does_not_know() {
     let said = core.said();
     assert!(said[0].starts_with("fail invalid: the payload is not what network.devices takes"), "{said:?}");
     assert!(said[1].starts_with("answer "), "{said:?}");
+}
+
+#[tokio::test]
+async fn the_radios_the_devices_and_a_profile_are_read_and_set() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let (net, _steps) = Net::new(Ok(fake.clone()));
+    handle(&core, &question(RADIOS, ""), &net).await.unwrap();
+    handle(&core, &question(PROFILE, r#"{"uuid":"u-9"}"#), &net).await.unwrap();
+    handle(&core, &question(DEVICES, ""), &net).await.unwrap();
+    let said = core.take();
+    let r = json_of(&said[0], 1);
+    assert_eq!((r["wifi"].clone(), r["wwan"].clone(), r["connectivity"].clone()), (Value::Bool(true), Value::Bool(false), Value::from("full")));
+    assert_eq!(json_of(&said[1], 1)["settings"]["connection"]["autoconnect-priority"], 5);
+    assert_eq!(json_of(&said[2], 1)["devices"][1]["managed"], true);
+
+    handle(&core, &command(RADIO_SET, r#"{"radio":"wifi","enabled":false}"#), &net).await.unwrap();
+    handle(&core, &command(RADIO_SET, r#"{"radio":"bluetooth","enabled":false}"#), &net).await.unwrap();
+    handle(&core, &command(DEVICE_DISCONNECT, r#"{"device":"wlan0"}"#), &net).await.unwrap();
+    handle(&core, &command(DEVICE_CONNECT, r#"{"device":"wlan0"}"#), &net).await.unwrap();
+    handle(&core, &command(PROFILE_DEACTIVATE, r#"{"uuid":"u-9"}"#), &net).await.unwrap();
+    handle(&core, &command(PROFILE_DEACTIVATE, r#"{"uuid":"u-1"}"#), &net).await.unwrap();
+    handle(&core, &command(PROFILE_UPDATE, r#"{"uuid":"u-9","metered":"maybe"}"#), &net).await.unwrap();
+    handle(&core, &command(PROFILE_UPDATE, r#"{"uuid":"u-9","name":"Home","autoconnect_priority":10,"metered":"yes"}"#), &net).await.unwrap();
+    assert_eq!(*fake.asked.lock().unwrap(), vec!["radio wifi false", "down wlan0", "up wlan0", "deactivate u-9"]);
+    let said = core.take();
+    assert_eq!(said[0], "ack Done: wifi is off");
+    assert_eq!(said[1], "ack Failed: invalid: radio is wifi, wwan or networking");
+    assert_eq!(said[2], "ack Done: wlan0 is down");
+    assert_eq!(said[3], "ack Done: wlan0 is being brought up");
+    assert_eq!(said[4], "ack Done: profile u-9 is no longer active");
+    assert!(said[5].starts_with("ack Failed: not_found"), "{said:?}");
+    assert_eq!(said[6], "ack Failed: invalid: metered is yes, no or unknown");
+    assert_eq!(said[7], "ack Done: profile u-9 updated");
 }

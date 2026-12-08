@@ -5,8 +5,8 @@ fallback: the connection, the devices, the Wi-Fi networks in range, the saved pr
 
 | | |
 | --- | --- |
-| questions | `network.status` (the connection, with its sequence), `network.devices`, `network.access-points`, `network.profiles`, `network.permissions`, `network.link` (the last reading of the link, with its sequence) |
-| commands | `network.wifi.scan`, `network.wifi.connect`, `network.wifi.disconnect`, `network.wifi.hotspot.start`, `network.wifi.hotspot.stop`, `network.profiles.activate`, `network.profiles.update`, `network.profiles.forget`, `network.ethernet.apply` |
+| questions | `network.status` (the connection, with its sequence), `network.devices`, `network.access-points`, `network.profiles`, `network.permissions`, `network.link` (the last reading of the link, with its sequence), `network.radios` (networking, Wi-Fi, mobile broadband, and what the host reaches), `network.profile` `{uuid}` (a profile's settings, every section, no secret) |
+| commands | `network.wifi.scan`, `network.wifi.connect`, `network.wifi.disconnect`, `network.wifi.hotspot.start`, `network.wifi.hotspot.stop`, `network.profiles.activate`, `network.profiles.update`, `network.profiles.forget`, `network.profiles.deactivate`, `network.ethernet.apply`, `network.radio.set` `{radio, enabled}`, `network.device.connect` `{device}`, `network.device.disconnect` `{device}` |
 | streams | `network.status`: every change of the connection and every step of one being made, none lost; `network.devices`: the devices, whole, at every change; `network.scan`: the access points in range, the manager asked to scan only while it flows; `network.link`: every 2 s while it flows, the device the host is on its network through, the signal of the access point it is joined to, and the bytes a second it receives and sends |
 | occurrences | `network.connected` (10), `network.disconnected` (30), `network.job.finished` when a command acknowledged as still running ends |
 
@@ -36,3 +36,28 @@ Take it into an application with `yoke-compose add plugin https://github.com/yok
 Build it with `yoke-compose build`, and try it from `try/`, which holds an application and a panel for it.
 
 Licensed under the Apache License 2.0.
+
+## What 0.4.0 adds
+
+**Every device, whatever its kind.** `network.devices` names Wi-Fi, Ethernet, Bluetooth, mobile broadband,
+bridges, bonds, VLANs, tunnels, WireGuard, virtual Ethernet and Wi-Fi Direct devices by their kind, and
+states of each its driver, its MTU, the profile active on it (`connection`, `connection_uuid`), whether the
+manager manages it and brings it up on its own, and its IPv6 address — a global one before a link-local one.
+A profile states the device it is active on as `active_on`, and its last use as `last_used_unix`.
+
+**The radios.** `network.radios` states whether networking, the Wi-Fi and mobile broadband are on, whether
+a hardware switch holds the Wi-Fi or the modem off, and the manager's connectivity — `full`, `limited`,
+`portal`, `none` or `unknown`. `network.radio.set` turns `wifi`, `wwan` or `networking` on or off.
+
+**A device by itself.** `network.device.connect` brings a device up with the best profile the manager has
+for it; `network.device.disconnect` takes it down and keeps it down until it is asked up again.
+`network.profiles.deactivate` takes a profile down where it is active, and fails as `not_found` where it
+is not.
+
+**A profile whole.** `network.profile` gives a profile's settings as the manager holds them, section by
+section; the manager's `GetSettings` never carries a secret, and the Plugin never asks for one there.
+`network.profiles.update` also takes `name`, `autoconnect_priority` and `metered` (`yes`, `no`,
+`unknown`).
+
+With ConnMan, the new questions and commands fail as `unsupported`.
+

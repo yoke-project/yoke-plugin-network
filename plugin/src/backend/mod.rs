@@ -105,6 +105,31 @@ pub trait NetworkBackend: Send + Sync + 'static {
         Err(NetworkError::Unsupported("permissions"))
     }
 
+    /// The radios and the networking as a whole.
+    async fn radios(&self) -> Result<Radios, NetworkError> {
+        Err(NetworkError::Unsupported("radios"))
+    }
+    /// Turns a radio ("wifi", "wwan") or the networking ("networking") on or off.
+    async fn set_radio(&self, _radio: &str, _enabled: bool) -> Result<(), NetworkError> {
+        Err(NetworkError::Unsupported("radios"))
+    }
+    /// Brings a device up with the best profile the manager has for it.
+    async fn connect_device(&self, _device: &str) -> Result<(), NetworkError> {
+        Err(NetworkError::Unsupported("connecting a device"))
+    }
+    /// Takes a device down, and keeps it down until it is asked up.
+    async fn disconnect_device(&self, _device: &str) -> Result<(), NetworkError> {
+        Err(NetworkError::Unsupported("disconnecting a device"))
+    }
+    /// Deactivates a profile where it is active.
+    async fn deactivate_profile(&self, _uuid: &str) -> Result<(), NetworkError> {
+        Err(NetworkError::Unsupported("deactivating a profile"))
+    }
+    /// A profile's settings, every section, no secret among them.
+    async fn profile_settings(&self, _uuid: &str) -> Result<serde_json::Value, NetworkError> {
+        Err(NetworkError::Unsupported("a profile's settings"))
+    }
+
     fn subscribe_signals(&self) -> broadcast::Receiver<BackendEvent>;
 }
 

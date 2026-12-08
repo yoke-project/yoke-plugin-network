@@ -47,7 +47,11 @@ pub const PROFILES: &str = "network.profiles";
 pub const PERMISSIONS: &str = "network.permissions";
 /// The link the host is on its network through: its signal, and what it carries, with its sequence.
 pub const LINK: &str = "network.link";
-pub const QUERIES: [&str; 6] = [STATUS, DEVICES, ACCESS_POINTS, PROFILES, PERMISSIONS, LINK];
+/// The radios and the networking as a whole, and what the host reaches.
+pub const RADIOS: &str = "network.radios";
+/// One profile's settings, whole but for its secrets.
+pub const PROFILE: &str = "network.profile";
+pub const QUERIES: [&str; 8] = [STATUS, DEVICES, ACCESS_POINTS, PROFILES, PERMISSIONS, LINK, RADIOS, PROFILE];
 
 pub const WIFI_SCAN: &str = "network.wifi.scan";
 pub const WIFI_CONNECT: &str = "network.wifi.connect";
@@ -58,7 +62,11 @@ pub const PROFILE_ACTIVATE: &str = "network.profiles.activate";
 pub const PROFILE_UPDATE: &str = "network.profiles.update";
 pub const PROFILE_FORGET: &str = "network.profiles.forget";
 pub const ETHERNET_APPLY: &str = "network.ethernet.apply";
-pub const COMMANDS: [&str; 9] = [
+pub const RADIO_SET: &str = "network.radio.set";
+pub const DEVICE_CONNECT: &str = "network.device.connect";
+pub const DEVICE_DISCONNECT: &str = "network.device.disconnect";
+pub const PROFILE_DEACTIVATE: &str = "network.profiles.deactivate";
+pub const COMMANDS: [&str; 13] = [
     WIFI_SCAN,
     WIFI_CONNECT,
     WIFI_DISCONNECT,
@@ -68,6 +76,10 @@ pub const COMMANDS: [&str; 9] = [
     PROFILE_UPDATE,
     PROFILE_FORGET,
     ETHERNET_APPLY,
+    RADIO_SET,
+    DEVICE_CONNECT,
+    DEVICE_DISCONNECT,
+    PROFILE_DEACTIVATE,
 ];
 
 /// The access points in range, while it flows.
@@ -287,6 +299,25 @@ pub struct UpdateInput {
     pub eap: Option<EapInput>,
     pub ipv4: Option<Ipv4Input>,
     pub ipv6_disabled: Option<bool>,
+    /// The profile's name.
+    pub name: Option<String>,
+    pub autoconnect_priority: Option<i32>,
+    /// `yes`, `no` or `unknown`.
+    pub metered: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadioInput {
+    /// `wifi`, `wwan` or `networking`.
+    pub radio: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedDeviceInput {
+    pub device: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,6 +353,8 @@ fn device_json(d: &bt::Device) -> Value {
     json!({
         "name": d.name, "mac": d.mac, "kind": d.kind.as_str(), "state": d.state.as_str(), "carrier": d.carrier,
         "ssid": d.ssid, "ip4": d.ip4, "ip6": d.ip6, "gw": d.gw, "dns": d.dns, "speed_mbps": d.speed_mbps,
+        "driver": d.driver, "mtu": d.mtu, "connection": d.connection, "connection_uuid": d.connection_uuid,
+        "autoconnect": d.autoconnect, "managed": d.managed,
     })
 }
 
@@ -337,6 +370,7 @@ fn profile_json(p: &bt::Profile) -> Value {
     json!({
         "uuid": p.uuid, "id": p.id, "kind": p.kind.as_str(), "ssid": p.ssid,
         "security": p.security.map(|s| s.as_str()), "autoconnect": p.autoconnect, "last_used_unix": p.last_used_unix,
+        "active_on": p.active_on,
     })
 }
 
@@ -733,6 +767,19 @@ impl Net {
                 let last = self.link.lock().unwrap().record.clone();
                 if last.is_null() { self.read_link().await } else { last }
             }
+            RADIOS => {
+                let _: NoInput = input(query, payload)?;
+                let r = self.manager()?.radios().await?;
+                json!({
+                    "schema": SCHEMA, "networking": r.networking, "wifi": r.wifi, "wifi_hardware": r.wifi_hardware,
+                    "wwan": r.wwan, "wwan_hardware": r.wwan_hardware, "connectivity": r.connectivity,
+                })
+            }
+            PROFILE => {
+                let i: UuidInput = input(query, payload)?;
+                let settings = self.manager()?.profile_settings(&i.uuid).await?;
+                json!({ "schema": SCHEMA, "uuid": i.uuid, "settings": settings })
+            }
             other => return Err(Error::Invalid(format!("{other} is not a question of {PLUGIN}"))),
         };
         Ok(v.to_string().into_bytes())
@@ -793,7 +840,16 @@ impl Net {
             }
             PROFILE_UPDATE => {
                 let i: UpdateInput = input(command, payload)?;
+                if i.metered.as_deref().is_some_and(|m| !["yes", "no", "unknown"].contains(&m)) {
+                    return Err(Error::Invalid("metered is yes, no or unknown".into()));
+                }
+                if i.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
+                    return Err(Error::Invalid("name is empty".into()));
+                }
                 let patch = bt::ProfilePatch {
+                    name: i.name,
+                    autoconnect_priority: i.autoconnect_priority,
+                    metered: i.metered,
                     autoconnect: i.autoconnect,
                     password: i.password,
                     eap: i.eap.map(Into::into),
@@ -812,6 +868,29 @@ impl Net {
                 let i: EthernetInput = input(command, payload)?;
                 let uuid = self.manager()?.apply_ethernet(&i.device, i.ipv4.into()).await?;
                 Ok(format!("{} configured (profile {uuid})", i.device))
+            }
+            RADIO_SET => {
+                let i: RadioInput = input(command, payload)?;
+                if !["wifi", "wwan", "networking"].contains(&i.radio.as_str()) {
+                    return Err(Error::Invalid("radio is wifi, wwan or networking".into()));
+                }
+                self.manager()?.set_radio(&i.radio, i.enabled).await?;
+                Ok(format!("{} is {}", i.radio, if i.enabled { "on" } else { "off" }))
+            }
+            DEVICE_CONNECT => {
+                let i: NamedDeviceInput = input(command, payload)?;
+                self.manager()?.connect_device(&i.device).await?;
+                Ok(format!("{} is being brought up", i.device))
+            }
+            DEVICE_DISCONNECT => {
+                let i: NamedDeviceInput = input(command, payload)?;
+                self.manager()?.disconnect_device(&i.device).await?;
+                Ok(format!("{} is down", i.device))
+            }
+            PROFILE_DEACTIVATE => {
+                let i: UuidInput = input(command, payload)?;
+                self.manager()?.deactivate_profile(&i.uuid).await?;
+                Ok(format!("profile {} is no longer active", i.uuid))
             }
             other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
         }

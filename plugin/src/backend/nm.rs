@@ -30,6 +30,7 @@ const IFACE_NM_AP:        &str = "org.freedesktop.NetworkManager.AccessPoint";
 const IFACE_NM_SETTINGS:  &str = "org.freedesktop.NetworkManager.Settings";
 const IFACE_NM_CONN:      &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const IFACE_NM_IP4:       &str = "org.freedesktop.NetworkManager.IP4Config";
+const IFACE_NM_IP6:       &str = "org.freedesktop.NetworkManager.IP6Config";
 const IFACE_NM_ACTIVE:    &str = "org.freedesktop.NetworkManager.Connection.Active";
 const IFACE_PROPERTIES:   &str = "org.freedesktop.DBus.Properties";
 
@@ -37,6 +38,15 @@ const IFACE_PROPERTIES:   &str = "org.freedesktop.DBus.Properties";
 const NM_DEVICE_TYPE_ETHERNET: u32 = 1;
 const NM_DEVICE_TYPE_WIFI:     u32 = 2;
 const NM_DEVICE_TYPE_LOOPBACK: u32 = 32;
+const NM_DEVICE_TYPE_BT:       u32 = 5;
+const NM_DEVICE_TYPE_MODEM:    u32 = 8;
+const NM_DEVICE_TYPE_BOND:     u32 = 10;
+const NM_DEVICE_TYPE_VLAN:     u32 = 11;
+const NM_DEVICE_TYPE_BRIDGE:   u32 = 13;
+const NM_DEVICE_TYPE_TUN:      u32 = 16;
+const NM_DEVICE_TYPE_VETH:     u32 = 20;
+const NM_DEVICE_TYPE_WIREGUARD: u32 = 29;
+const NM_DEVICE_TYPE_WIFI_P2P: u32 = 30;
 
 // NM device state constants — translated to DeviceState.
 fn map_device_state(n: u32) -> DeviceState {
@@ -62,7 +72,103 @@ fn map_device_kind(n: u32) -> DeviceKind {
         NM_DEVICE_TYPE_WIFI     => DeviceKind::Wifi,
         NM_DEVICE_TYPE_ETHERNET => DeviceKind::Ethernet,
         NM_DEVICE_TYPE_LOOPBACK => DeviceKind::Loopback,
+        NM_DEVICE_TYPE_BT       => DeviceKind::Bluetooth,
+        NM_DEVICE_TYPE_MODEM    => DeviceKind::Modem,
+        NM_DEVICE_TYPE_BOND     => DeviceKind::Bond,
+        NM_DEVICE_TYPE_VLAN     => DeviceKind::Vlan,
+        NM_DEVICE_TYPE_BRIDGE   => DeviceKind::Bridge,
+        NM_DEVICE_TYPE_TUN      => DeviceKind::Tun,
+        NM_DEVICE_TYPE_VETH     => DeviceKind::Veth,
+        NM_DEVICE_TYPE_WIREGUARD => DeviceKind::Wireguard,
+        NM_DEVICE_TYPE_WIFI_P2P => DeviceKind::WifiP2p,
         _                       => DeviceKind::Other,
+    }
+}
+
+/// A profile's kind, from its `connection.type`.
+fn profile_kind(typ: &str) -> DeviceKind {
+    match typ {
+        "802-11-wireless" => DeviceKind::Wifi,
+        "802-3-ethernet" | "pppoe" => DeviceKind::Ethernet,
+        "bluetooth" => DeviceKind::Bluetooth,
+        "gsm" | "cdma" => DeviceKind::Modem,
+        "bridge" => DeviceKind::Bridge,
+        "bond" => DeviceKind::Bond,
+        "vlan" => DeviceKind::Vlan,
+        "tun" => DeviceKind::Tun,
+        "wireguard" => DeviceKind::Wireguard,
+        "vpn" => DeviceKind::Vpn,
+        "loopback" => DeviceKind::Loopback,
+        "veth" => DeviceKind::Veth,
+        "wifi-p2p" => DeviceKind::WifiP2p,
+        _ => DeviceKind::Other,
+    }
+}
+
+/// The active connection's name and uuid, on a device, where one is.
+async fn active_of(conn: &Connection, device: &str) -> (Option<String>, Option<String>) {
+    let Ok(v) = get_property(conn, NM_BUS, device, IFACE_NM_DEVICE, "ActiveConnection").await else { return (None, None) };
+    let Some(path) = val_path(&v).filter(|p| p.as_str() != "/" && !p.as_str().is_empty()) else { return (None, None) };
+    let id = get_property(conn, NM_BUS, path.as_str(), IFACE_NM_ACTIVE, "Id").await.ok().map(|v| val_str(&v));
+    let uuid = get_property(conn, NM_BUS, path.as_str(), IFACE_NM_ACTIVE, "Uuid").await.ok().map(|v| val_str(&v));
+    (id, uuid)
+}
+
+/// By profile uuid, the device it is active on.
+async fn active_devices(conn: &Connection) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(v) = get_property(conn, NM_BUS, NM_PATH, IFACE_NM, "ActiveConnections").await else { return out };
+    for a in val_path_vec(&v) {
+        let Ok(uuid) = get_property(conn, NM_BUS, a.as_str(), IFACE_NM_ACTIVE, "Uuid").await else { continue };
+        let Ok(devs) = get_property(conn, NM_BUS, a.as_str(), IFACE_NM_ACTIVE, "Devices").await else { continue };
+        if let Some(d) = val_path_vec(&devs).first() {
+            if let Ok(name) = get_property(conn, NM_BUS, d.as_str(), IFACE_NM_DEVICE, "Interface").await {
+                out.insert(val_str(&uuid), val_str(&name));
+            }
+        }
+    }
+    out
+}
+
+/// A setting's value as JSON: what a person reads of a profile. Byte arrays that are text (an SSID) are
+/// given as text; other bytes as numbers.
+fn setting_json(v: &Value<'_>) -> serde_json::Value {
+    use serde_json::json;
+    match v {
+        Value::Value(b) => setting_json(b),
+        Value::Bool(b) => json!(b),
+        Value::U8(n) => json!(n),
+        Value::I16(n) => json!(n),
+        Value::U16(n) => json!(n),
+        Value::I32(n) => json!(n),
+        Value::U32(n) => json!(n),
+        Value::I64(n) => json!(n),
+        Value::U64(n) => json!(n),
+        Value::F64(n) => json!(n),
+        Value::Str(s) => json!(s.as_str()),
+        Value::ObjectPath(p) => json!(p.as_str()),
+        Value::Signature(s) => json!(s.to_string()),
+        Value::Array(a) => {
+            let items: Vec<&Value<'_>> = a.iter().collect();
+            if !items.is_empty() && items.iter().all(|i| matches!(i, Value::U8(_))) {
+                let bytes: Vec<u8> = items.iter().map(|i| if let Value::U8(b) = i { *b } else { 0 }).collect();
+                if let Ok(s) = String::from_utf8(bytes.clone()) {
+                    return json!(s);
+                }
+                return json!(bytes);
+            }
+            serde_json::Value::Array(items.into_iter().map(setting_json).collect())
+        }
+        Value::Dict(d) => {
+            let mut m = serde_json::Map::new();
+            for (k, v) in d.iter() {
+                let key = match k { Value::Str(s) => s.to_string(), other => format!("{other:?}") };
+                m.insert(key, setting_json(v));
+            }
+            serde_json::Value::Object(m)
+        }
+        Value::Structure(s) => serde_json::Value::Array(s.fields().iter().map(setting_json).collect()),
+        _ => serde_json::Value::Null,
     }
 }
 
@@ -354,6 +460,23 @@ async fn read_device(
 
     let carrier = state == DeviceState::Activated || state == DeviceState::IpConfig
         || state == DeviceState::IpCheck;
+    let driver = get_property(conn, NM_BUS, p, IFACE_NM_DEVICE, "Driver").await.ok().map(|v| val_str(&v)).filter(|s| !s.is_empty());
+    let mtu = get_property(conn, NM_BUS, p, IFACE_NM_DEVICE, "Mtu").await.ok().map(|v| val_u32(&v)).filter(|m| *m > 0);
+    let managed = get_property(conn, NM_BUS, p, IFACE_NM_DEVICE, "Managed").await.map(|v| val_bool(&v)).unwrap_or(false);
+    let autoconnect = get_property(conn, NM_BUS, p, IFACE_NM_DEVICE, "Autoconnect").await.map(|v| val_bool(&v)).unwrap_or(false);
+    let (connection, connection_uuid) = active_of(conn, p).await;
+    let mut ip6 = None;
+    if let Ok(ip6_path_v) = get_property(conn, NM_BUS, p, IFACE_NM_DEVICE, "Ip6Config").await {
+        if let Some(ip6_path) = val_path(&ip6_path_v).filter(|q| q.as_str() != "/" && !q.as_str().is_empty()) {
+            if let Ok(v) = get_property(conn, NM_BUS, ip6_path.as_str(), IFACE_NM_IP6, "AddressData").await {
+                if let serde_json::Value::Array(a) = setting_json(&v) {
+                    // The global address first; a link-local one only where there is no other.
+                    let all: Vec<String> = a.iter().filter_map(|d| Some(format!("{}/{}", d.get("address")?.as_str()?, d.get("prefix")?))).collect();
+                    ip6 = all.iter().find(|a| !a.starts_with("fe80")).or(all.first()).cloned();
+                }
+            }
+        }
+    }
 
     Ok(Device {
         name: iface,
@@ -363,10 +486,16 @@ async fn read_device(
         carrier,
         ssid,
         ip4,
-        ip6: None,
+        ip6,
         gw,
         dns,
         speed_mbps,
+        driver,
+        mtu,
+        connection,
+        connection_uuid,
+        autoconnect,
+        managed,
     })
 }
 
@@ -844,8 +973,12 @@ impl NetworkBackend for NmBackend {
         let v = get_property(&conn, NM_BUS, NM_SETTINGS_PATH, IFACE_NM_SETTINGS, "Connections").await?;
         let paths = val_path_vec(&v);
         let mut out = Vec::with_capacity(paths.len());
+        let active = active_devices(&conn).await;
         for p in paths {
-            if let Some(prof) = read_profile(&conn, &p).await { out.push(prof); }
+            if let Some(mut prof) = read_profile(&conn, &p).await {
+                prof.active_on = active.get(&prof.uuid).cloned();
+                out.push(prof);
+            }
         }
         Ok(out)
     }
@@ -885,6 +1018,16 @@ impl NetworkBackend for NmBackend {
         }
         if let Some(ipv4_cfg) = patch.ipv4 {
             settings.insert("ipv4".into(), ipv4_config_to_settings(&ipv4_cfg));
+        }
+        if let Some(name) = patch.name {
+            settings.entry("connection".into()).or_default().insert("id".into(), Value::from(name).try_to_owned().unwrap());
+        }
+        if let Some(priority) = patch.autoconnect_priority {
+            settings.entry("connection".into()).or_default().insert("autoconnect-priority".into(), Value::I32(priority).try_to_owned().unwrap());
+        }
+        if let Some(metered) = patch.metered {
+            let n: i32 = match metered.as_str() { "yes" => 1, "no" => 2, _ => 0 };
+            settings.entry("connection".into()).or_default().insert("metered".into(), Value::I32(n).try_to_owned().unwrap());
         }
         if let Some(disabled) = patch.ipv6_disabled {
             let mut ipv6: HashMap<String, OwnedValue> = HashMap::new();
@@ -948,6 +1091,97 @@ impl NetworkBackend for NmBackend {
             .await
             .map_err(map_dbus_err)?;
         profile_uuid(&conn, &conn_path).await
+    }
+
+    async fn radios(&self) -> Result<Radios, NetworkError> {
+        let conn = self.manager();
+        let b = |name: &'static str| {
+            let conn = conn.clone();
+            async move { get_property(&conn, NM_BUS, NM_PATH, IFACE_NM, name).await.map(|v| val_bool(&v)).unwrap_or(false) }
+        };
+        let connectivity = match get_property(&conn, NM_BUS, NM_PATH, IFACE_NM, "Connectivity").await.map(|v| val_u32(&v)).unwrap_or(0) {
+            1 => "none",
+            2 => "portal",
+            3 => "limited",
+            4 => "full",
+            _ => "unknown",
+        };
+        Ok(Radios {
+            networking: b("NetworkingEnabled").await,
+            wifi: b("WirelessEnabled").await,
+            wifi_hardware: b("WirelessHardwareEnabled").await,
+            wwan: b("WwanEnabled").await,
+            wwan_hardware: b("WwanHardwareEnabled").await,
+            connectivity: connectivity.into(),
+        })
+    }
+
+    async fn set_radio(&self, radio: &str, enabled: bool) -> Result<(), NetworkError> {
+        let conn = self.manager();
+        let nm = zbus::Proxy::new(&conn, NM_BUS, NM_PATH, IFACE_NM).await?;
+        match radio {
+            "networking" => {
+                // Enable fails when the state is already the one asked.
+                let now = get_property(&conn, NM_BUS, NM_PATH, IFACE_NM, "NetworkingEnabled").await.map(|v| val_bool(&v)).unwrap_or(!enabled);
+                if now != enabled {
+                    let _: () = nm.call("Enable", &(enabled,)).await.map_err(map_dbus_err)?;
+                }
+            }
+            "wifi" => nm.set_property("WirelessEnabled", enabled).await.map_err(|e| map_dbus_err(e.into()))?,
+            "wwan" => nm.set_property("WwanEnabled", enabled).await.map_err(|e| map_dbus_err(e.into()))?,
+            other => return Err(NetworkError::Invalid(format!("no radio {other}: wifi, wwan or networking"))),
+        }
+        Ok(())
+    }
+
+    async fn connect_device(&self, device: &str) -> Result<(), NetworkError> {
+        let conn = self.manager();
+        let dev_path = find_device_by_name(&conn, device).await?;
+        let nm = zbus::Proxy::new(&conn, NM_BUS, NM_PATH, IFACE_NM).await?;
+        let none = OwnedObjectPath::try_from("/").map_err(|e| NetworkError::Other(format!("op path: {e}")))?;
+        // No profile named: the manager takes the best one it has for the device.
+        let _: OwnedObjectPath = nm.call("ActivateConnection", &(&none, &dev_path, &none)).await.map_err(map_dbus_err)?;
+        Ok(())
+    }
+
+    async fn disconnect_device(&self, device: &str) -> Result<(), NetworkError> {
+        let conn = self.manager();
+        let dev_path = find_device_by_name(&conn, device).await?;
+        let proxy = zbus::Proxy::new(&conn, NM_BUS, dev_path.as_str(), IFACE_NM_DEVICE).await?;
+        let _: () = proxy.call("Disconnect", &()).await.map_err(map_dbus_err)?;
+        Ok(())
+    }
+
+    async fn deactivate_profile(&self, uuid: &str) -> Result<(), NetworkError> {
+        let conn = self.manager();
+        let v = get_property(&conn, NM_BUS, NM_PATH, IFACE_NM, "ActiveConnections").await?;
+        for a in val_path_vec(&v) {
+            if let Ok(u) = get_property(&conn, NM_BUS, a.as_str(), IFACE_NM_ACTIVE, "Uuid").await {
+                if val_str(&u) == uuid {
+                    let nm = zbus::Proxy::new(&conn, NM_BUS, NM_PATH, IFACE_NM).await?;
+                    let _: () = nm.call("DeactivateConnection", &(&a,)).await.map_err(map_dbus_err)?;
+                    return Ok(());
+                }
+            }
+        }
+        Err(NetworkError::NotFound)
+    }
+
+    async fn profile_settings(&self, uuid: &str) -> Result<serde_json::Value, NetworkError> {
+        let conn = self.manager();
+        let path = find_profile_path(&conn, uuid).await?;
+        let proxy = zbus::Proxy::new(&conn, NM_BUS, path.as_str(), IFACE_NM_CONN).await?;
+        // GetSettings never carries a secret: those are GetSecrets', which is not asked here.
+        let settings: NmSettingsMap = proxy.call("GetSettings", &()).await?;
+        let mut out = serde_json::Map::new();
+        for (section, values) in settings {
+            let mut m = serde_json::Map::new();
+            for (k, v) in values {
+                m.insert(k, setting_json(&v));
+            }
+            out.insert(section, serde_json::Value::Object(m));
+        }
+        Ok(serde_json::Value::Object(out))
     }
 
     fn subscribe_signals(&self) -> broadcast::Receiver<BackendEvent> {
@@ -1075,11 +1309,10 @@ async fn read_profile(conn: &Connection, path: &OwnedObjectPath) -> Option<Profi
     let id   = connection.get("id").map(val_str).unwrap_or_default();
     let typ  = connection.get("type").map(val_str).unwrap_or_default();
     let autoconnect = connection.get("autoconnect").map(val_bool).unwrap_or(true);
-    let last_used = connection.get("timestamp").map(|v| val_u32(v) as i64).filter(|&t| t > 0);
+    // `timestamp` is a u64: read as such, or every profile would be one never used.
+    let last_used = connection.get("timestamp").map(|v| match setting_json(v) { serde_json::Value::Number(n) => n.as_i64().unwrap_or(0), _ => 0 }).filter(|&t| t > 0);
 
-    let kind = if typ == "802-11-wireless" { DeviceKind::Wifi }
-               else if typ == "802-3-ethernet" { DeviceKind::Ethernet }
-               else { DeviceKind::Other };
+    let kind = profile_kind(&typ);
 
     let (ssid, security) = if kind == DeviceKind::Wifi {
         let ssid = settings.get("802-11-wireless")
@@ -1111,5 +1344,6 @@ async fn read_profile(conn: &Connection, path: &OwnedObjectPath) -> Option<Profi
         security,
         autoconnect,
         last_used_unix: last_used,
+        active_on: None,
     })
 }
