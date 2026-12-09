@@ -495,3 +495,12 @@ async fn the_radios_the_devices_and_a_profile_are_read_and_set() {
     assert_eq!(said[6], "ack Failed: invalid: metered is yes, no or unknown");
     assert_eq!(said[7], "ack Done: profile u-9 updated");
 }
+
+#[test]
+fn a_vpn_file_is_told_by_its_kind_or_its_name() {
+    assert_eq!(vpn_kind("/home/a/wg0.conf", None).unwrap(), "wireguard");
+    assert_eq!(vpn_kind("/home/a/Office.OVPN", None).unwrap(), "openvpn");
+    assert_eq!(vpn_kind("/home/a/office.pcf", Some("vpnc")).unwrap(), "vpnc");
+    assert!(vpn_kind("/home/a/office.pcf", None).is_err());
+    assert!(vpn_kind("/home/a/wg0.conf", Some("ipsec-by-hand")).is_err());
+}

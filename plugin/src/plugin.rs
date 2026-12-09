@@ -66,7 +66,9 @@ pub const RADIO_SET: &str = "network.radio.set";
 pub const DEVICE_CONNECT: &str = "network.device.connect";
 pub const DEVICE_DISCONNECT: &str = "network.device.disconnect";
 pub const PROFILE_DEACTIVATE: &str = "network.profiles.deactivate";
-pub const COMMANDS: [&str; 13] = [
+/// A VPN's file, made a profile.
+pub const VPN_IMPORT: &str = "network.vpn.import";
+pub const COMMANDS: [&str; 14] = [
     WIFI_SCAN,
     WIFI_CONNECT,
     WIFI_DISCONNECT,
@@ -80,6 +82,7 @@ pub const COMMANDS: [&str; 13] = [
     DEVICE_CONNECT,
     DEVICE_DISCONNECT,
     PROFILE_DEACTIVATE,
+    VPN_IMPORT,
 ];
 
 /// The access points in range, while it flows.
@@ -324,6 +327,38 @@ pub struct NamedDeviceInput {
 #[serde(deny_unknown_fields)]
 pub struct UuidInput {
     pub uuid: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VpnImportInput {
+    /// The file, by its absolute path.
+    pub path: String,
+    /// What it is; where not given, `.conf` is WireGuard's and `.ovpn` OpenVPN's.
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+/// The kinds of VPN a file is imported as.
+pub const VPN_KINDS: [&str; 7] = ["wireguard", "openvpn", "vpnc", "openconnect", "pptp", "l2tp", "strongswan"];
+
+/// What a VPN's file is, from its kind given or its extension.
+pub fn vpn_kind(path: &str, kind: Option<&str>) -> Result<String, Error> {
+    if let Some(k) = kind {
+        return if VPN_KINDS.contains(&k) {
+            Ok(k.to_string())
+        } else {
+            Err(Error::Invalid(format!("kind is one of {}", VPN_KINDS.join(", "))))
+        };
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".conf") {
+        Ok("wireguard".into())
+    } else if lower.ends_with(".ovpn") {
+        Ok("openvpn".into())
+    } else {
+        Err(Error::Invalid("the kind cannot be told from the file's name: give kind".into()))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -886,6 +921,18 @@ impl Net {
                 let i: NamedDeviceInput = input(command, payload)?;
                 self.manager()?.disconnect_device(&i.device).await?;
                 Ok(format!("{} is down", i.device))
+            }
+            VPN_IMPORT => {
+                let i: VpnImportInput = input(command, payload)?;
+                if !i.path.starts_with('/') {
+                    return Err(Error::Invalid("path is absolute".into()));
+                }
+                if !std::path::Path::new(&i.path).is_file() {
+                    return Err(Error::Invalid(format!("{} is no file", i.path)));
+                }
+                let kind = vpn_kind(&i.path, i.kind.as_deref())?;
+                let uuid = self.manager()?.import_vpn(&kind, &i.path).await?;
+                Ok(format!("{kind} imported as profile {uuid}"))
             }
             PROFILE_DEACTIVATE => {
                 let i: UuidInput = input(command, payload)?;

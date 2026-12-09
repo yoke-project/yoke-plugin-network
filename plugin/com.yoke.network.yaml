@@ -23,6 +23,7 @@ commands:
   - id: network.device.connect
   - id: network.device.disconnect
   - id: network.profiles.deactivate
+  - id: network.vpn.import
 queries:
   - id: network.status
   - id: network.devices
@@ -100,6 +101,9 @@ capabilities:
   - name: command.network.profiles.deactivate.accept
     governs:
       command: network.profiles.deactivate
+  - name: command.network.vpn.import.accept
+    governs:
+      command: network.vpn.import
   - name: stream.network.status.publish
     governs:
       stream: network.status

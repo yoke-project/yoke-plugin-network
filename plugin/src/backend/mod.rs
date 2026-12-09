@@ -130,6 +130,12 @@ pub trait NetworkBackend: Send + Sync + 'static {
         Err(NetworkError::Unsupported("a profile's settings"))
     }
 
+    /// Imports a VPN's file as a new profile — `kind` as `nmcli connection import` takes it: wireguard,
+    /// openvpn, vpnc, openconnect… — and returns the profile's uuid.
+    async fn import_vpn(&self, _kind: &str, _path: &str) -> Result<String, NetworkError> {
+        Err(NetworkError::Unsupported("importing a VPN"))
+    }
+
     fn subscribe_signals(&self) -> broadcast::Receiver<BackendEvent>;
 }
 

@@ -1040,6 +1040,34 @@ impl NetworkBackend for NmBackend {
         Ok(())
     }
 
+    async fn import_vpn(&self, kind: &str, path: &str) -> Result<String, NetworkError> {
+        // NetworkManager has no import of its own on the bus: its VPN plugins' importers are reached through
+        // nmcli, which hands the file to the plugin of that kind.
+        let (kind, path) = (kind.to_string(), path.to_string());
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new("nmcli");
+            cmd.args(["--terse", "connection", "import", "type", &kind, "file", &path]).env("LC_ALL", "C");
+            if std::env::var_os("PATH").is_none() {
+                cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+            }
+            cmd.output()
+        })
+        .await
+        .map_err(|e| NetworkError::Other(e.to_string()))?
+        .map_err(|e| NetworkError::Unavailable(format!("nmcli cannot be run: {e}")))?;
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() {
+            let line = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("the import failed");
+            let line = line.trim_start_matches("Error: ").to_string();
+            return Err(if line.contains("not authorized") || line.contains("Insufficient privileges") {
+                NetworkError::PermissionDenied
+            } else {
+                NetworkError::Invalid(line)
+            });
+        }
+        imported_uuid(&said).ok_or_else(|| NetworkError::Other(format!("nmcli said no uuid: {}", said.trim())))
+    }
+
     async fn forget_profile(&self, uuid: &str) -> Result<(), NetworkError> {
         let conn = self.manager();
         let path = find_profile_path(&conn, uuid).await?;
@@ -1346,4 +1374,22 @@ async fn read_profile(conn: &Connection, path: &OwnedObjectPath) -> Option<Profi
         last_used_unix: last_used,
         active_on: None,
     })
+}
+
+/// The uuid in what `nmcli connection import` says: "Connection 'x' (uuid) successfully added."
+pub fn imported_uuid(said: &str) -> Option<String> {
+    let open = said.rfind('(')?;
+    let close = open + said[open..].find(')')?;
+    let uuid = &said[open + 1..close];
+    (uuid.len() == 36 && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then(|| uuid.to_string())
+}
+
+#[cfg(test)]
+mod import_tests {
+    #[test]
+    fn the_uuid_is_read_from_what_nmcli_says() {
+        let said = "Connection 'wg0' (5e3c1b5a-7c43-4a5e-9d2b-0c1a2b3c4d5e) successfully added.\n";
+        assert_eq!(super::imported_uuid(said).as_deref(), Some("5e3c1b5a-7c43-4a5e-9d2b-0c1a2b3c4d5e"));
+        assert_eq!(super::imported_uuid("Connection 'x' (nope) successfully added."), None);
+    }
 }

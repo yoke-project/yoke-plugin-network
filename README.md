@@ -6,7 +6,7 @@ fallback: the connection, the devices, the Wi-Fi networks in range, the saved pr
 | | |
 | --- | --- |
 | questions | `network.status` (the connection, with its sequence), `network.devices`, `network.access-points`, `network.profiles`, `network.permissions`, `network.link` (the last reading of the link, with its sequence), `network.radios` (networking, Wi-Fi, mobile broadband, and what the host reaches), `network.profile` `{uuid}` (a profile's settings, every section, no secret) |
-| commands | `network.wifi.scan`, `network.wifi.connect`, `network.wifi.disconnect`, `network.wifi.hotspot.start`, `network.wifi.hotspot.stop`, `network.profiles.activate`, `network.profiles.update`, `network.profiles.forget`, `network.profiles.deactivate`, `network.ethernet.apply`, `network.radio.set` `{radio, enabled}`, `network.device.connect` `{device}`, `network.device.disconnect` `{device}` |
+| commands | `network.wifi.scan`, `network.wifi.connect`, `network.wifi.disconnect`, `network.wifi.hotspot.start`, `network.wifi.hotspot.stop`, `network.profiles.activate`, `network.profiles.update`, `network.profiles.forget`, `network.profiles.deactivate`, `network.ethernet.apply`, `network.radio.set` `{radio, enabled}`, `network.device.connect` `{device}`, `network.device.disconnect` `{device}`, `network.vpn.import` `{path, kind?}` |
 | streams | `network.status`: every change of the connection and every step of one being made, none lost; `network.devices`: the devices, whole, at every change; `network.scan`: the access points in range, the manager asked to scan only while it flows; `network.link`: every 2 s while it flows, the device the host is on its network through, the signal of the access point it is joined to, and the bytes a second it receives and sends |
 | occurrences | `network.connected` (10), `network.disconnected` (30), `network.job.finished` when a command acknowledged as still running ends |
 
@@ -53,6 +53,11 @@ a hardware switch holds the Wi-Fi or the modem off, and the manager's connectivi
 for it; `network.device.disconnect` takes it down and keeps it down until it is asked up again.
 `network.profiles.deactivate` takes a profile down where it is active, and fails as `not_found` where it
 is not.
+
+`network.vpn.import` makes a VPN's file a profile, through `nmcli connection import`, which hands it to the
+manager's plugin of its kind: `.conf` is WireGuard's and `.ovpn` OpenVPN's, otherwise `kind` says which
+(`wireguard`, `openvpn`, `vpnc`, `openconnect`, `pptp`, `l2tp`, `strongswan`; the manager's plugin for it
+installed). The profile is then listed as `vpn` or `wireguard`, and taken up and down as any profile.
 
 **A profile whole.** `network.profile` gives a profile's settings as the manager holds them, section by
 section; the manager's `GetSettings` never carries a secret, and the Plugin never asks for one there.
