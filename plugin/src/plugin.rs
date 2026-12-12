@@ -12,6 +12,10 @@
 //! - **The status carries a sequence.** `network.status` is a question and a stream of the same record: a
 //!   client that subscribes and then asks holds the present state, and drops what the stream brings at or
 //!   below the sequence it was answered with.
+//! - **The link keeps a recent history where the application asks for one** (`--history-seconds`): read on
+//!   a clock of its own, every `--history-step-ms`, whether or not `network.link` flows, and answered by
+//!   `network.history` with the sequence of its last reading. The history is of one device; a change of
+//!   device starts it again.
 //! - **Every occurrence carries its facts as JSON in its detail**, which is what an interface client
 //!   receives; the line is for the log.
 //! - **A secret is read and handed on, never written**: no passphrase reaches a log line, an
@@ -29,6 +33,7 @@ use tokio::sync::mpsc;
 use yoke_sdk::plugin::{Capability, Command, Declaration, Event, Object, Outcome, Question, Severity, Stream, Unit};
 
 use crate::backend::types as bt;
+use crate::history::{History, Refusal, Series};
 use crate::backend::{BackendEvent, NetworkBackend, NetworkError};
 
 pub const PLUGIN: &str = "com.yoke.network";
@@ -51,7 +56,9 @@ pub const LINK: &str = "network.link";
 pub const RADIOS: &str = "network.radios";
 /// One profile's settings, whole but for its secrets.
 pub const PROFILE: &str = "network.profile";
-pub const QUERIES: [&str; 8] = [STATUS, DEVICES, ACCESS_POINTS, PROFILES, PERMISSIONS, LINK, RADIOS, PROFILE];
+/// The link's recent history, where the application keeps one.
+pub const HISTORY: &str = "network.history";
+pub const QUERIES: [&str; 9] = [STATUS, DEVICES, ACCESS_POINTS, PROFILES, PERMISSIONS, LINK, RADIOS, PROFILE, HISTORY];
 
 pub const WIFI_SCAN: &str = "network.wifi.scan";
 pub const WIFI_CONNECT: &str = "network.wifi.connect";
@@ -139,6 +146,10 @@ pub enum Error {
     Invalid(String),
     /// The manager's answer.
     Network(NetworkError),
+    /// What was asked for is not kept.
+    NotFound(String),
+    /// What this deployment will never give, as the application set it up.
+    Unsupported(String),
 }
 
 impl From<NetworkError> for Error {
@@ -151,6 +162,8 @@ impl From<NetworkError> for Error {
 pub fn code(e: &Error) -> &'static str {
     match e {
         Error::Invalid(_) => "invalid",
+        Error::NotFound(_) => "not_found",
+        Error::Unsupported(_) => "unsupported",
         Error::Network(e) => match e {
             NetworkError::Unavailable(_) => "unavailable",
             NetworkError::PermissionDenied => "permission_denied",
@@ -168,7 +181,7 @@ pub fn code(e: &Error) -> &'static str {
 /// the manager is handed secrets and never says them back.
 pub fn message(e: &Error) -> String {
     match e {
-        Error::Invalid(m) => m.clone(),
+        Error::Invalid(m) | Error::NotFound(m) | Error::Unsupported(m) => m.clone(),
         Error::Network(e) => e.to_string(),
     }
 }
@@ -190,6 +203,60 @@ fn input<T: DeserializeOwned>(what: &str, payload: &[u8]) -> Result<T, Error> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NoInput {}
+
+/// What `network.history` takes.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoryInput {
+    /// `network.link`, the one stream with a history; it is the one when absent.
+    pub stream: Option<String>,
+    /// The series wanted, by name; all when absent.
+    pub series: Option<Vec<String>>,
+    /// The span back from now; all that is kept when absent.
+    pub seconds: Option<u64>,
+    /// At most how many points a series.
+    pub points: Option<usize>,
+}
+
+/// What the application sets among the unit's arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// How far back the link's history goes; 0, the default, keeps none.
+    pub history_seconds: u64,
+    /// How often the history reads the link, whether or not `network.link` flows; at least a second.
+    pub history_step_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { history_seconds: 0, history_step_ms: 10_000 }
+    }
+}
+
+impl Config {
+    /// `--history-seconds N` and `--history-step-ms N`; anything else, or a value that does not read,
+    /// leaves the default, and a step under a second is a second.
+    pub fn from_args(args: impl IntoIterator<Item = String>) -> Self {
+        let mut c = Config::default();
+        let mut args = args.into_iter();
+        while let Some(a) = args.next() {
+            let value = args.next();
+            let value = value.as_deref();
+            match a.as_str() {
+                "--history-seconds" => c.history_seconds = value.and_then(|v| v.parse().ok()).unwrap_or(c.history_seconds),
+                "--history-step-ms" => c.history_step_ms = value.and_then(|v| v.parse().ok()).unwrap_or(c.history_step_ms),
+                _ => {}
+            }
+        }
+        c.history_step_ms = c.history_step_ms.max(1000);
+        c
+    }
+}
+
+/// The series the link's history keeps, in the order a reading gives them.
+pub fn link_series() -> Vec<Series> {
+    vec![Series::new("rx_bytes_per_s", Some("B/s")), Series::new("tx_bytes_per_s", Some("B/s"))]
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -479,11 +546,19 @@ impl Status {
     }
 }
 
-/// The link as last read: the reading's count, the record, and the counters it was read with.
+/// A device's counters as a reading found them, which the next reading's rates are measured from.
+type Counted = Option<(String, u64, u64, Instant)>;
+
+/// The link as last read: the reading's count, the record, and the counters each clock read it with —
+/// the stream's every 2 s while it flows, the history's every step — so that each rate is the mean over
+/// its own clock's interval. Then the history, and the device it is of.
 struct Link {
     sequence: u64,
     record: Value,
-    last: Option<(String, u64, u64, Instant)>,
+    last: Counted,
+    history_last: Counted,
+    history: Option<History>,
+    history_device: Option<String>,
 }
 
 /// A device's received and sent bytes, as the kernel counts them since it came up.
@@ -518,6 +593,7 @@ pub struct Net {
     link: Mutex<Link>,
     link_flows: AtomicBool,
     counters: Counters,
+    config: Config,
 }
 
 impl Net {
@@ -529,6 +605,11 @@ impl Net {
 
     /// As [`Net::new`], with the counters a test stands in for the kernel's.
     pub fn with_counters(backend: Backend, counters: Counters) -> (Arc<Net>, mpsc::Receiver<bt::ProgressUpdate>) {
+        Net::configured(backend, counters, Config::default())
+    }
+
+    /// As [`Net::with_counters`], with what the application set among the unit's arguments.
+    pub fn configured(backend: Backend, counters: Counters, config: Config) -> (Arc<Net>, mpsc::Receiver<bt::ProgressUpdate>) {
         let (progress, steps) = mpsc::channel(64);
         let net = Net {
             backend,
@@ -538,9 +619,17 @@ impl Net {
             status_flows: AtomicBool::new(false),
             devices_flow: AtomicBool::new(false),
             scan_flows: AtomicBool::new(false),
-            link: Mutex::new(Link { sequence: 0, record: Value::Null, last: None }),
+            link: Mutex::new(Link {
+                sequence: 0,
+                record: Value::Null,
+                last: None,
+                history_last: None,
+                history: None,
+                history_device: None,
+            }),
             link_flows: AtomicBool::new(false),
             counters,
+            config,
         };
         (Arc::new(net), steps)
     }
@@ -561,11 +650,21 @@ impl Net {
         self.link_flows.load(Ordering::Relaxed)
     }
 
+    /// Whether the application keeps a history of the link, which the caller reads it for on a clock of
+    /// the history's step.
+    pub fn keeps_history(&self) -> bool {
+        self.config.history_seconds > 0
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// Reads the link once: the device the host is on its network through, the signal of the access
     /// point it is joined to where it is Wi-Fi, and the bytes a second it received and sent since the
-    /// last reading of that device — none at the first, or after the device changed. Every reading is
-    /// counted, whether or not it is emitted.
-    async fn read_link(&self) -> Value {
+    /// last reading of that device on the same clock — none at the first, or after the device changed.
+    /// Every reading is counted, whether or not it is emitted; the history's is folded into the history.
+    async fn read_link(&self, for_history: bool) -> Value {
         let devices = match &self.backend {
             Ok(b) => b.list_devices().await.unwrap_or_default(),
             Err(_) => vec![],
@@ -580,11 +679,14 @@ impl Net {
             _ => None,
         };
         let now = Instant::now();
+        let at = now_ms();
         let counted = d.and_then(|d| (self.counters)(&d.name).map(|(rx, tx)| (d.name.clone(), rx, tx)));
-        let mut link = self.link.lock().unwrap();
-        let rates = match (&counted, &link.last) {
-            (Some((name, rx, tx)), Some((was, prx, ptx, at))) if name == was => {
-                let seconds = now.duration_since(*at).as_secs_f64();
+        let mut guard = self.link.lock().unwrap();
+        let link = &mut *guard;
+        let base = if for_history { &mut link.history_last } else { &mut link.last };
+        let rates = match (&counted, &*base) {
+            (Some((name, rx, tx)), Some((was, prx, ptx, then))) if name == was => {
+                let seconds = now.duration_since(*then).as_secs_f64();
                 if seconds > 0.0 {
                     let rate = |n: u64, p: u64| (n.saturating_sub(p) as f64 / seconds).round() as u64;
                     Some((rate(*rx, *prx), rate(*tx, *ptx)))
@@ -594,19 +696,73 @@ impl Net {
             }
             _ => None,
         };
-        link.last = counted.map(|(name, rx, tx)| (name, rx, tx, now));
+        *base = counted.map(|(name, rx, tx)| (name, rx, tx, now));
         link.sequence += 1;
         link.record = json!({
             "schema": SCHEMA,
             "sequence": link.sequence,
-            "at": now_ms(),
+            "at": at,
             "device": d.map(|d| d.name.clone()),
             "kind": d.map(|d| d.kind.as_str()),
             "signal_pct": signal,
             "rx_bytes_per_s": rates.map(|r| r.0),
             "tx_bytes_per_s": rates.map(|r| r.1),
         });
+        if for_history {
+            // On no network: no point, and nothing dropped. Through another device: a history anew,
+            // starting with this reading.
+            if let Some(d) = d {
+                if link.history.is_none() || link.history_device.as_deref() != Some(d.name.as_str()) {
+                    let span_ms = self.config.history_seconds.saturating_mul(1000);
+                    link.history = Some(History::new(link_series(), self.config.history_step_ms, span_ms));
+                    link.history_device = Some(d.name.clone());
+                }
+                if let Some(h) = &mut link.history {
+                    let values = [rates.map(|r| r.0 as f64), rates.map(|r| r.1 as f64)];
+                    h.record(at, link.sequence, &values);
+                }
+            }
+        }
         link.record.clone()
+    }
+
+    /// One reading for the history, on its own clock, where the application keeps one.
+    pub async fn read_history(&self) {
+        if self.keeps_history() {
+            self.read_link(true).await;
+        }
+    }
+
+    /// The answer to `network.history`: the link's history at `now`, or why there is none to give.
+    pub fn history(&self, i: HistoryInput, now: u64) -> Result<Value, Error> {
+        let stream = i.stream.as_deref().unwrap_or(LINK);
+        if stream != LINK {
+            return Err(Error::NotFound(format!("{stream} keeps no history: {LINK} is the stream with one")));
+        }
+        if !self.keeps_history() {
+            return Err(Error::Unsupported("the application keeps no history: --history-seconds is 0".into()));
+        }
+        self.manager()?;
+        let link = self.link.lock().unwrap();
+        let mut v = match &link.history {
+            Some(h) => h.answer(LINK, i.series.as_deref(), i.seconds, i.points, now).map_err(|r| match r {
+                Refusal::Invalid(m) => Error::Invalid(m),
+                Refusal::NotFound(m) => Error::NotFound(m),
+            })?,
+            None => {
+                // No reading on a network yet: an empty history, at the sequence the stream is at.
+                let empty = History::new(link_series(), self.config.history_step_ms, self.config.history_seconds * 1000);
+                let mut v = empty.answer(LINK, i.series.as_deref(), i.seconds, i.points, now).map_err(|r| match r {
+                    Refusal::Invalid(m) => Error::Invalid(m),
+                    Refusal::NotFound(m) => Error::NotFound(m),
+                })?;
+                v["sequence"] = json!(link.sequence);
+                v
+            }
+        };
+        v["schema"] = json!(SCHEMA);
+        v["device"] = json!(link.history_device);
+        Ok(v)
     }
 
     /// Reads the link and emits it, while `network.link` flows.
@@ -614,7 +770,7 @@ impl Net {
         if !self.linking() {
             return Ok(());
         }
-        let record = self.read_link().await;
+        let record = self.read_link(false).await;
         u.emit(LINK, record.to_string().into_bytes()).await
     }
 
@@ -800,7 +956,11 @@ impl Net {
                 self.manager()?;
                 // The last reading; one is taken now where there is none, carrying no rates yet.
                 let last = self.link.lock().unwrap().record.clone();
-                if last.is_null() { self.read_link().await } else { last }
+                if last.is_null() { self.read_link(false).await } else { last }
+            }
+            HISTORY => {
+                let i: HistoryInput = input(query, payload)?;
+                self.history(i, now_ms())?
             }
             RADIOS => {
                 let _: NoInput = input(query, payload)?;

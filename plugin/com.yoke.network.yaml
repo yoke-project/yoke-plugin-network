@@ -33,6 +33,7 @@ queries:
   - id: network.link
   - id: network.radios
   - id: network.profile
+  - id: network.history
 occurrences:
   - id: network.connected
   - id: network.disconnected
@@ -62,6 +63,9 @@ capabilities:
   - name: query.network.profile.answer
     governs:
       query: network.profile
+  - name: query.network.history.answer
+    governs:
+      query: network.history
   - name: command.network.wifi.scan.accept
     governs:
       command: network.wifi.scan

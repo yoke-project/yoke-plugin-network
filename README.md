@@ -5,7 +5,7 @@ fallback: the connection, the devices, the Wi-Fi networks in range, the saved pr
 
 | | |
 | --- | --- |
-| questions | `network.status` (the connection, with its sequence), `network.devices`, `network.access-points`, `network.profiles`, `network.permissions`, `network.link` (the last reading of the link, with its sequence), `network.radios` (networking, Wi-Fi, mobile broadband, and what the host reaches), `network.profile` `{uuid}` (a profile's settings, every section, no secret) |
+| questions | `network.status` (the connection, with its sequence), `network.devices`, `network.access-points`, `network.profiles`, `network.permissions`, `network.link` (the last reading of the link, with its sequence), `network.radios` (networking, Wi-Fi, mobile broadband, and what the host reaches), `network.profile` `{uuid}` (a profile's settings, every section, no secret), `network.history` `{stream?, series?, seconds?, points?}` (the link's recent history, where the application keeps one) |
 | commands | `network.wifi.scan`, `network.wifi.connect`, `network.wifi.disconnect`, `network.wifi.hotspot.start`, `network.wifi.hotspot.stop`, `network.profiles.activate`, `network.profiles.update`, `network.profiles.forget`, `network.profiles.deactivate`, `network.ethernet.apply`, `network.radio.set` `{radio, enabled}`, `network.device.connect` `{device}`, `network.device.disconnect` `{device}`, `network.vpn.import` `{path, kind?}` |
 | streams | `network.status`: every change of the connection and every step of one being made, none lost; `network.devices`: the devices, whole, at every change; `network.scan`: the access points in range, the manager asked to scan only while it flows; `network.link`: every 2 s while it flows, the device the host is on its network through, the signal of the access point it is joined to, and the bytes a second it receives and sends |
 | occurrences | `network.connected` (10), `network.disconnected` (30), `network.job.finished` when a command acknowledged as still running ends |
@@ -36,6 +36,53 @@ Take it into an application with `yoke-compose add plugin https://github.com/yok
 Build it with `yoke-compose build`, and try it from `try/`, which holds an application and a panel for it.
 
 Licensed under the Apache License 2.0.
+
+## The recent history of the link
+
+**Where the application asks for it, the link keeps its recent history in memory, and never on disk**:
+every reading for the last 15 minutes, then one point a minute holding the mean, the minimum and the
+maximum, back to `--history-seconds`. It is **off by default** (`--history-seconds` 0): kept, it is a
+wake-up where there is none, since the link is otherwise read only while `network.link` flows. On, the
+link is read every `--history-step-ms` (10000; at least 1000) whether or not anyone watches, and each
+such reading's bytes a second are the mean over that step. Nothing is written anywhere, and a history
+starts again with the unit. Six hours at a reading every 10 s hold about 13 KiB.
+
+The history holds two **series**, named as `network.link`'s frame names them, in bytes a second:
+`rx_bytes_per_s` and `tx_bytes_per_s`.
+
+`network.history` takes optionally `stream` (`network.link`, the one stream with a history), `series`
+(the names wanted; all when absent), `seconds` (the span back from now; all that is kept when absent) and
+`points` (at most how many points a series, 2 to 10,000). It answers
+
+    {"schema": 1, "stream": "network.link", "device": "wlan0", "sequence": 2160, "since_ms": …,
+     "step_ms": 10000, "series": [{"name": "rx_bytes_per_s", "unit": "B/s",
+     "points": [{"at_ms": …, "value": 48211}, …]}, …]}
+
+oldest first. A point that stands for one reading holds `at_ms` and `value`; one that stands for several —
+a minute of the older readings, or points folded together — holds their mean as `value`, and `min` and
+`max`. Where fewer points are asked than are kept, the span is cut into that many equal lengths of time
+and each is folded into one point. A reading that measures nothing yet — the first on a device — gives no
+point. `since_ms` is the oldest moment kept; `step_ms` is how often the history reads.
+
+**The history is of one device**, the one the host reaches its network through, which the answer names
+as `device` (`null` until the host was seen on a network). When that device changes — the cable left for
+Wi-Fi — the history kept is dropped and a new one starts at the change: `device` names the new one, and
+`since_ms` moves to the change. A reading that finds the host on no network keeps no point and drops
+nothing: back through the same device, the history goes on with a gap.
+
+**An interface that opens a chart** subscribes to `network.link`, then asks `network.history`, and drops
+what the stream brings at or below the `sequence` the history was answered with: every reading counts in
+one sequence, the history's and the stream's alike, so the two join with no reading lost and none twice.
+The stream then brings a reading every 2 s, closer than the history's step.
+
+A history the application keeps none of is failed as `unsupported`; a stream other than `network.link`,
+or a series the history does not keep, as `not_found`; a payload it cannot read, as `invalid`; with no
+network manager, as `unavailable`.
+
+## Arguments
+
+The application sets among the unit's arguments `--history-seconds` (0, no history) and
+`--history-step-ms` (10000), and grants `query.network.history.answer` where it asks the history.
 
 ## What 0.4.0 adds
 

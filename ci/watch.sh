@@ -37,6 +37,8 @@ cd "$root/try" || finish "FAIL  $CASE — no try/"
 yoke-compose remove units.network > /dev/null 2>&1
 rm -f components/plugins/network manifests/com.yoke.network.yaml
 said="$(yoke-compose add plugin .. --yes 2>&1)" || finish "FAIL  $CASE — the Plugin is not taken under $release: $(tail -n 2 <<<"$said" | tr '\n' ' ')"
+# The history is off by default; .03 asks it of a unit that keeps one, an hour read every second.
+said="$(yoke-compose set units.network.args '["--history-seconds", "3600", "--history-step-ms", "1000"]' 2>&1)" || finish "FAIL  $CASE — the unit's arguments are not set under $release: $said"
 
 cd "$root" || exit 1
 yoke app run --from try > "$work/run.log" 2>&1 &
@@ -84,6 +86,26 @@ panel() { # <instance>; says why on a failure
 }
 if panel "$instance" > "$work/why"; then verdict2="pass  $PANEL"; else verdict2="FAIL  $PANEL — under $release: $(cat "$work/why")"; fi
 
+# The link's history, asked of the unit the arguments above made keep one. A runner has no NetworkManager,
+# so there it is failed as unavailable; on a host with one, it is answered.
+HISTORY=yoke-plugin-network:the-watch.03
+# std: yoke-plugin-network:the-watch.03
+history() { # <instance>; says why on a failure
+  yoke plugin grant com.yoke.network query.network.history.answer --instance "$1" > /dev/null || { echo "the grant was refused"; return 1; }
+  yoke unit restart network --instance "$1" > /dev/null || { echo "the unit did not restart"; return 1; }
+  sleep 5
+  local said
+  if said="$(yoke unit ask network network.history --instance "$1" 2>&1)"; then
+    grep -q '"stream":"network.link"' <<<"$said" || { echo "the answer is not the link's: $said"; return 1; }
+    grep -Eq '"sequence":[1-9]' <<<"$said" || { echo "the answer counts no reading: $said"; return 1; }
+    grep -q '"step_ms":1000' <<<"$said" || { echo "the answer is not at the step asked: $said"; return 1; }
+    grep -q '"rx_bytes_per_s"' <<<"$said" && grep -q '"tx_bytes_per_s"' <<<"$said" || { echo "a series is missing: $said"; return 1; }
+  else
+    grep -q 'unavailable' <<<"$said" || { echo "the question was refused, and not for want of a manager: $said"; return 1; }
+  fi
+}
+if history "$instance" > "$work/why"; then verdict3="pass  $HISTORY"; else verdict3="FAIL  $HISTORY — under $release: $(cat "$work/why")"; fi
+
 kill -INT "$running" 2>/dev/null
 for _ in $(seq 1 30); do kill -0 "$running" 2>/dev/null || break; sleep 1; done
-finish "$verdict" "$verdict2"
+finish "$verdict" "$verdict2" "$verdict3"

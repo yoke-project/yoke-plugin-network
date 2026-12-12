@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use network::backend::detect_backend;
-use network::plugin::{declaration, handle, Net};
+use network::plugin::{declaration, handle, kernel_counters, Config, Net};
 use tokio::sync::broadcast::error::RecvError;
 use yoke_sdk::plugin::{start, Event};
 
@@ -40,7 +40,8 @@ async fn main() {
         eprintln!("network: {err}");
     }
     let mut said = backend.as_ref().ok().map(|b| b.subscribe_signals());
-    let (net, mut steps) = Net::new(backend);
+    let config = Config::from_args(std::env::args().skip(1));
+    let (net, mut steps) = Net::configured(backend, kernel_counters(), config);
     // The status as the Plugin finds it: sequence 1, and no occurrence.
     if let Err(err) = net.refresh(unit.as_ref()).await {
         eprintln!("network: {err}");
@@ -52,6 +53,9 @@ async fn main() {
     // Nor is the link read unless `network.link` flows.
     let mut link_tick = tokio::time::interval(LINK_TICK);
     link_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The history, where the application keeps one, reads the link on a clock of its own.
+    let mut history_tick = tokio::time::interval(Duration::from_millis(net.config().history_step_ms));
+    history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("network listens for SIGTERM");
     loop {
@@ -113,6 +117,7 @@ async fn main() {
                     eprintln!("network: {err}");
                 }
             },
+            _ = history_tick.tick(), if net.keeps_history() => net.read_history().await,
             _ = term.recv() => {
                 // Asked to stop: close the Session in order, and leave once it has ended.
                 let _ = unit.close().await;

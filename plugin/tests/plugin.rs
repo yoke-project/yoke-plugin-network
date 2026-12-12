@@ -504,3 +504,145 @@ fn a_vpn_file_is_told_by_its_kind_or_its_name() {
     assert!(vpn_kind("/home/a/office.pcf", None).is_err());
     assert!(vpn_kind("/home/a/wg0.conf", Some("ipsec-by-hand")).is_err());
 }
+
+/// A manager whose host reaches its network through `wlan0`, read for a history kept an hour every
+/// second, with counters the case moves.
+fn kept(fake: &Arc<Fake>) -> (Arc<Net>, Arc<Mutex<(u64, u64)>>) {
+    let counted = Arc::new(Mutex::new((0u64, 0u64)));
+    let read = counted.clone();
+    let config = Config { history_seconds: 3600, history_step_ms: 1000 };
+    let (net, _steps) = Net::configured(Ok(fake.clone()), Box::new(move |_d: &str| Some(*read.lock().unwrap())), config);
+    (net, counted)
+}
+
+async fn history(core: &Core, net: &Net, payload: &str) -> Value {
+    handle(core, &question(HISTORY, payload), net).await.unwrap();
+    let said = core.take();
+    assert!(said[0].starts_with("answer "), "{said:?}");
+    json_of(&said[0], 1)
+}
+
+#[tokio::test]
+async fn the_history_is_off_unless_the_application_keeps_one() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let (net, _steps) = Net::new(Ok(fake.clone()));
+    net.read_history().await;
+    handle(&core, &question(HISTORY, "{}"), &net).await.unwrap();
+    assert_eq!(core.take(), vec!["fail unsupported: the application keeps no history: --history-seconds is 0".to_string()]);
+    // Nothing was read for it: the link's first reading is still to come.
+    handle(&core, &question(LINK, ""), &net).await.unwrap();
+    assert_eq!(json_of(&core.take()[0], 1)["sequence"], 1);
+}
+
+#[test]
+fn the_arguments_of_the_history() {
+    let args = |a: &[&str]| Config::from_args(a.iter().map(|s| s.to_string()));
+    assert_eq!(args(&[]), Config { history_seconds: 0, history_step_ms: 10_000 });
+    assert_eq!(args(&["--history-seconds", "21600", "--history-step-ms", "5000"]), Config { history_seconds: 21600, history_step_ms: 5000 });
+    assert_eq!(args(&["--history-step-ms", "10"]).history_step_ms, 1000, "a step is at least a second");
+    assert_eq!(args(&["--history-seconds", "six"]).history_seconds, 0);
+}
+
+#[tokio::test]
+async fn the_history_of_the_link_names_its_device_and_joins_the_stream_without_a_gap() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let (net, counted) = kept(&fake);
+    // Asked before a reading: empty, of no device yet, at sequence 0.
+    let empty = history(&core, &net, "{}").await;
+    assert_eq!((empty["sequence"].clone(), empty["device"].clone(), empty["since_ms"].clone()), (json!(0), Value::Null, Value::Null));
+    assert_eq!(empty["series"][0]["name"], "rx_bytes_per_s");
+    assert_eq!(empty["series"][1]["name"], "tx_bytes_per_s");
+
+    // Three readings of the history's clock, the stream not flowing: the first has no rate yet.
+    for step in 1..=3u64 {
+        *counted.lock().unwrap() = (step * 100_000, step * 10_000);
+        net.read_history().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let a = history(&core, &net, r#"{"stream":"network.link"}"#).await;
+    assert_eq!((a["schema"].clone(), a["stream"].clone(), a["device"].clone()), (json!(1), json!(LINK), json!("wlan0")));
+    assert_eq!((a["sequence"].clone(), a["step_ms"].clone()), (json!(3), json!(1000)));
+    let rx = a["series"][0]["points"].as_array().unwrap();
+    assert_eq!(rx.len(), 2, "the first reading measures nothing yet: {a}");
+    assert!(rx.iter().all(|p| p["value"].as_f64().unwrap() > 500_000.0), "{a}");
+    assert_eq!(a["series"][0]["unit"], "B/s");
+
+    // A late interface: it subscribes, the stream brings a reading, then it asks. The answer's sequence
+    // is the history's last reading; what the stream brings above it is newer, and nothing is missing.
+    net.activated(&core, LINK).await.unwrap();
+    let joined = json_of(&core.take()[0], 2);
+    assert_eq!(joined["sequence"], 4);
+    net.read_history().await;
+    let a = history(&core, &net, "{}").await;
+    assert_eq!(a["sequence"], 5);
+    net.emit_link(&core).await.unwrap();
+    let next = json_of(&core.take()[0], 2);
+    assert_eq!(next["sequence"], 6, "dropped at or below 5, kept above");
+
+    // A series asked for alone, and a stream with no history.
+    let tx = history(&core, &net, r#"{"series":["tx_bytes_per_s"],"seconds":60}"#).await;
+    assert_eq!(tx["series"].as_array().unwrap().len(), 1);
+    handle(&core, &question(HISTORY, r#"{"stream":"network.status"}"#), &net).await.unwrap();
+    handle(&core, &question(HISTORY, r#"{"series":["signal_pct"]}"#), &net).await.unwrap();
+    handle(&core, &question(HISTORY, r#"{"points":1}"#), &net).await.unwrap();
+    handle(&core, &question(HISTORY, r#"{"device":"wlan0"}"#), &net).await.unwrap();
+    let said = core.take();
+    assert!(said[0].starts_with("fail not_found: network.status keeps no history"), "{said:?}");
+    assert!(said[1].starts_with("fail not_found: network.link keeps no series signal_pct"), "{said:?}");
+    assert!(said[2].starts_with("fail invalid: points is 1"), "{said:?}");
+    assert!(said[3].starts_with("fail invalid: the payload is not what network.history takes"), "{said:?}");
+}
+
+#[tokio::test]
+async fn a_change_of_device_starts_the_history_again_and_a_moment_off_the_network_does_not() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let (net, counted) = kept(&fake);
+    for step in 1..=3u64 {
+        *counted.lock().unwrap() = (step * 100_000, step * 10_000);
+        net.read_history().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = history(&core, &net, "{}").await;
+    let since = before["since_ms"].as_u64().unwrap();
+
+    // On no network for a reading: no point, nothing dropped, the sequence counted.
+    fake.wifi(DeviceState::Disconnected);
+    net.read_history().await;
+    let off = history(&core, &net, "{}").await;
+    assert_eq!((off["device"].clone(), off["since_ms"].clone(), off["sequence"].clone()), (json!("wlan0"), json!(since), json!(3)));
+    assert_eq!(off["series"][0]["points"].as_array().unwrap().len(), 2);
+
+    // Back through the same device: the history goes on, with a gap.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    fake.wifi(DeviceState::Activated);
+    net.read_history().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    *counted.lock().unwrap() = (500_000, 50_000);
+    net.read_history().await;
+    let back = history(&core, &net, "{}").await;
+    assert_eq!((back["device"].clone(), back["since_ms"].clone(), back["sequence"].clone()), (json!("wlan0"), json!(since), json!(6)));
+    assert_eq!(back["series"][0]["points"].as_array().unwrap().len(), 3);
+
+    // Through a cable instead: the history starts again at the change, of the new device.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    {
+        let mut devices = fake.devices.lock().unwrap();
+        devices[1] = device("wlan0", DeviceKind::Wifi, DeviceState::Disconnected, None);
+        devices.push(device("eth0", DeviceKind::Ethernet, DeviceState::Activated, Some("192.168.1.1")));
+    }
+    net.read_history().await;
+    let cable = history(&core, &net, "{}").await;
+    assert_eq!((cable["device"].clone(), cable["sequence"].clone()), (json!("eth0"), json!(7)));
+    assert!(cable["since_ms"].as_u64().unwrap() > since, "since_ms moves to the change: {cable}");
+    assert!(cable["series"][0]["points"].as_array().unwrap().is_empty(), "nothing of wlan0 is kept: {cable}");
+}
+
+#[tokio::test]
+async fn with_no_manager_the_history_is_unavailable() {
+    let core = Core::default();
+    let config = Config { history_seconds: 3600, history_step_ms: 1000 };
+    let (net, _steps) = Net::configured(Err(NetworkError::Unavailable("no bus".into())), kernel_counters(), config);
+    net.read_history().await;
+    handle(&core, &question(HISTORY, ""), &net).await.unwrap();
+    assert!(core.take()[0].starts_with("fail unavailable: "));
+}

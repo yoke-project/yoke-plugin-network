@@ -30,3 +30,16 @@
 | **Precondition** | the instance of `.01`, running; X under Xvfb, and Slint's software renderer |
 | **Action** | build the panel in `try/ui` and run it on the application's channel `panel` of that instance |
 | **Expected** | within 60 s the panel says *Attached* — the window it draws and its stderr say the same — so a Slint panel written with the Rust interface library opens a Session on the published contract and reads its opening |
+
+## yoke-plugin-network:the-watch.03 — with a history asked for, the Plugin answers the link's recent history, joined to the stream by its sequence
+
+| Field | Value |
+| --- | --- |
+| **Cites** | specs/95.40 |
+| **Level** | L3 |
+| **Method** | check |
+| **Not applicable in** | — |
+| **Label** | blocking |
+| **Precondition** | the instance of `.01`, running, its unit given `--history-seconds 3600 --history-step-ms 1000` when the Plugin is taken; NetworkManager or not |
+| **Action** | grant `network.history`, restart the unit, let it read for a few seconds, and ask the history |
+| **Expected** | where a manager runs, the answer states `stream` `network.link`, a sequence above zero, `step_ms` 1000 and the series `rx_bytes_per_s` and `tx_bytes_per_s`; where none does, the question is failed as `unavailable` |
