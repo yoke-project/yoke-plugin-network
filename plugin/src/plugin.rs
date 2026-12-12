@@ -551,7 +551,7 @@ type Counted = Option<(String, u64, u64, Instant)>;
 
 /// The link as last read: the reading's count, the record, and the counters each clock read it with —
 /// the stream's every 2 s while it flows, the history's every step — so that each rate is the mean over
-/// its own clock's interval. Then the history, and the device it is of.
+/// its own clock's interval. Then the history, and the device it is of; and since when the link is up.
 struct Link {
     sequence: u64,
     record: Value,
@@ -559,6 +559,17 @@ struct Link {
     history_last: Counted,
     history: Option<History>,
     history_device: Option<String>,
+    up: Option<Up>,
+}
+
+/// The link up through a device: since when, and the device's counters then, which the bytes of the
+/// connection are counted from. Up already at the unit's first reading, it is that reading's time, and the
+/// counters are counted from naught: the device's bytes since it came up.
+struct Up {
+    device: String,
+    since_ms: u64,
+    rx: u64,
+    tx: u64,
 }
 
 /// A device's received and sent bytes, as the kernel counts them since it came up.
@@ -626,6 +637,7 @@ impl Net {
                 history_last: None,
                 history: None,
                 history_device: None,
+                up: None,
             }),
             link_flows: AtomicBool::new(false),
             counters,
@@ -696,7 +708,25 @@ impl Net {
             }
             _ => None,
         };
-        *base = counted.map(|(name, rx, tx)| (name, rx, tx, now));
+        *base = counted.clone().map(|(name, rx, tx)| (name, rx, tx, now));
+        let counts = counted.as_ref().map(|(_, rx, tx)| (*rx, *tx));
+        // Up through the same device as before, its counters not gone back: the same connection. Through
+        // another, or anew: from now, and its counters now — at the first reading, from naught.
+        let first = link.sequence == 0;
+        link.up = match (counted, link.up.take()) {
+            (Some((name, rx, tx)), Some(up)) if up.device == name && rx >= up.rx && tx >= up.tx => Some(up),
+            (Some((name, rx, tx)), _) => Some(Up {
+                device: name,
+                since_ms: at,
+                rx: if first { 0 } else { rx },
+                tx: if first { 0 } else { tx },
+            }),
+            (None, _) => None,
+        };
+        let totals = match (counts, &link.up) {
+            (Some((rx, tx)), Some(up)) => Some((rx - up.rx, tx - up.tx)),
+            _ => None,
+        };
         link.sequence += 1;
         link.record = json!({
             "schema": SCHEMA,
@@ -707,6 +737,9 @@ impl Net {
             "signal_pct": signal,
             "rx_bytes_per_s": rates.map(|r| r.0),
             "tx_bytes_per_s": rates.map(|r| r.1),
+            "up_since": link.up.as_ref().map(|u| u.since_ms),
+            "rx_bytes": totals.map(|t| t.0),
+            "tx_bytes": totals.map(|t| t.1),
         });
         if for_history {
             // On no network: no point, and nothing dropped. Through another device: a history anew,

@@ -301,6 +301,9 @@ async fn the_link_carries_the_signal_and_the_bytes_a_second_with_its_sequence() 
     assert_eq!((first["sequence"].clone(), first["device"].clone(), first["kind"].clone()), (json!(1), json!("wlan0"), json!("wifi")));
     assert_eq!(first["signal_pct"], 80);
     assert!(first["rx_bytes_per_s"].is_null() && first["tx_bytes_per_s"].is_null());
+    // Up already at the first reading: since that reading, and the device's bytes since it came up.
+    assert_eq!(first["up_since"], first["at"]);
+    assert_eq!((first["rx_bytes"].clone(), first["tx_bytes"].clone()), (json!(1_000), json!(500)));
 
     // While it flows each reading is emitted, with the bytes a second since the one before.
     net.activated(&core, LINK).await.unwrap();
@@ -314,6 +317,9 @@ async fn the_link_carries_the_signal_and_the_bytes_a_second_with_its_sequence() 
     assert_eq!(next["sequence"], 3);
     let (rx, tx) = (next["rx_bytes_per_s"].as_u64().unwrap(), next["tx_bytes_per_s"].as_u64().unwrap());
     assert!(rx > 500_000 && rx <= 1_000_000 && tx > 50_000 && tx <= 100_000, "{rx} {tx}");
+    // The same connection: the same start, and its bytes grown.
+    assert_eq!(next["up_since"], first["up_since"]);
+    assert_eq!((next["rx_bytes"].clone(), next["tx_bytes"].clone()), (json!(201_000), json!(20_500)));
 
     // The question answers the last reading, which a late subscriber joins by.
     handle(&core, &question(LINK, ""), &net).await.unwrap();
@@ -323,6 +329,44 @@ async fn the_link_carries_the_signal_and_the_bytes_a_second_with_its_sequence() 
     net.stopped(LINK);
     net.emit_link(&core).await.unwrap();
     assert!(core.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_link_up_again_is_counted_from_then() {
+    let fake = Fake::new();
+    let core = Core::default();
+    let counted = Arc::new(Mutex::new((1_000u64, 500u64)));
+    let read = counted.clone();
+    let (net, _steps) =
+        Net::with_counters(Ok(fake.clone()), Box::new(move |d: &str| (d == "wlan0").then(|| *read.lock().unwrap())));
+
+    // Read as it flows, each emission a reading.
+    net.activated(&core, LINK).await.unwrap();
+    core.take();
+    net.emit_link(&core).await.unwrap();
+    let first = json_of(&core.take()[0], 2);
+
+    // Down: no start, no bytes.
+    fake.wifi(DeviceState::Disconnected);
+    net.emit_link(&core).await.unwrap();
+    let down = json_of(&core.take()[0], 2);
+    assert!(down["up_since"].is_null() && down["rx_bytes"].is_null() && down["tx_bytes"].is_null(), "{down}");
+
+    // Up again, the kernel's counters going on: from that reading, and from the counters then.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    *counted.lock().unwrap() = (9_000, 4_000);
+    fake.wifi(DeviceState::Activated);
+    net.emit_link(&core).await.unwrap();
+    let again = json_of(&core.take()[0], 2);
+    assert_eq!(again["up_since"], again["at"]);
+    assert!(again["up_since"].as_u64() > first["up_since"].as_u64());
+    assert_eq!((again["rx_bytes"].clone(), again["tx_bytes"].clone()), (json!(0), json!(0)));
+
+    *counted.lock().unwrap() = (12_000, 4_500);
+    net.emit_link(&core).await.unwrap();
+    let later = json_of(&core.take()[0], 2);
+    assert_eq!(later["up_since"], again["up_since"]);
+    assert_eq!((later["rx_bytes"].clone(), later["tx_bytes"].clone()), (json!(3_000), json!(500)));
 }
 
 #[tokio::test]
