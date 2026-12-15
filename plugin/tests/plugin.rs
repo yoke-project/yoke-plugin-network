@@ -36,6 +36,8 @@ fn device(name: &str, kind: DeviceKind, state: DeviceState, gw: Option<&str>) ->
 /// last connection, and takes a minute to connect to the network `slow`.
 struct Fake {
     devices: Mutex<Vec<Device>>,
+    /// How many times the devices were listed.
+    listed: Mutex<u32>,
     asked: Mutex<Vec<String>>,
     connect: Mutex<Option<WifiConnectRequest>>,
     signals: broadcast::Sender<BackendEvent>,
@@ -48,6 +50,7 @@ impl Fake {
                 device("lo", DeviceKind::Loopback, DeviceState::Activated, None),
                 device("wlan0", DeviceKind::Wifi, DeviceState::Activated, Some("192.168.1.1")),
             ]),
+            listed: Mutex::new(0),
             asked: Mutex::new(vec![]),
             connect: Mutex::new(None),
             signals: broadcast::channel(8).0,
@@ -67,6 +70,7 @@ impl NetworkBackend for Fake {
         "fake"
     }
     async fn list_devices(&self) -> Result<Vec<Device>, NetworkError> {
+        *self.listed.lock().unwrap() += 1;
         Ok(self.devices.lock().unwrap().clone())
     }
     async fn list_access_points(&self, _device: Option<&str>) -> Result<Vec<AccessPoint>, NetworkError> {
@@ -199,6 +203,12 @@ impl Acts for Core {
     async fn emit(&self, stream: &str, payload: Vec<u8>) -> Result<(), yoke_sdk::base::Error> {
         self.push(format!("emit {stream} {}", String::from_utf8_lossy(&payload)))
     }
+}
+
+/// The manager says its devices changed, as it does whenever they do; what the Plugin says of it is let go.
+async fn changed(core: &Core, net: &Net) {
+    net.on_backend_event(core, &BackendEvent::DevicesChanged).await.unwrap();
+    core.take();
 }
 
 fn question(r#type: &str, payload: &str) -> Event {
@@ -348,6 +358,7 @@ async fn a_link_up_again_is_counted_from_then() {
 
     // Down: no start, no bytes.
     fake.wifi(DeviceState::Disconnected);
+    changed(&core, &net).await;
     net.emit_link(&core).await.unwrap();
     let down = json_of(&core.take()[0], 2);
     assert!(down["up_since"].is_null() && down["rx_bytes"].is_null() && down["tx_bytes"].is_null(), "{down}");
@@ -356,6 +367,7 @@ async fn a_link_up_again_is_counted_from_then() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     *counted.lock().unwrap() = (9_000, 4_000);
     fake.wifi(DeviceState::Activated);
+    changed(&core, &net).await;
     net.emit_link(&core).await.unwrap();
     let again = json_of(&core.take()[0], 2);
     assert_eq!(again["up_since"], again["at"]);
@@ -651,6 +663,7 @@ async fn a_change_of_device_starts_the_history_again_and_a_moment_off_the_networ
 
     // On no network for a reading: no point, nothing dropped, the sequence counted.
     fake.wifi(DeviceState::Disconnected);
+    changed(&core, &net).await;
     net.read_history().await;
     let off = history(&core, &net, "{}").await;
     assert_eq!((off["device"].clone(), off["since_ms"].clone(), off["sequence"].clone()), (json!("wlan0"), json!(since), json!(3)));
@@ -659,6 +672,7 @@ async fn a_change_of_device_starts_the_history_again_and_a_moment_off_the_networ
     // Back through the same device: the history goes on, with a gap.
     tokio::time::sleep(Duration::from_millis(20)).await;
     fake.wifi(DeviceState::Activated);
+    changed(&core, &net).await;
     net.read_history().await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     *counted.lock().unwrap() = (500_000, 50_000);
@@ -674,6 +688,7 @@ async fn a_change_of_device_starts_the_history_again_and_a_moment_off_the_networ
         devices[1] = device("wlan0", DeviceKind::Wifi, DeviceState::Disconnected, None);
         devices.push(device("eth0", DeviceKind::Ethernet, DeviceState::Activated, Some("192.168.1.1")));
     }
+    changed(&core, &net).await;
     net.read_history().await;
     let cable = history(&core, &net, "{}").await;
     assert_eq!((cable["device"].clone(), cable["sequence"].clone()), (json!("eth0"), json!(7)));
@@ -689,4 +704,24 @@ async fn with_no_manager_the_history_is_unavailable() {
     net.read_history().await;
     handle(&core, &question(HISTORY, ""), &net).await.unwrap();
     assert!(core.take()[0].starts_with("fail unavailable: "));
+}
+
+#[tokio::test]
+async fn the_link_is_read_without_listing_the_devices_until_the_manager_says_they_changed() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let (net, _steps) = Net::new(Ok(fake.clone()));
+    let listed = || *fake.listed.lock().unwrap();
+    net.refresh(&core).await.unwrap();
+    net.activated(&core, LINK).await.unwrap();
+    for _ in 0..5 {
+        net.emit_link(&core).await.unwrap();
+    }
+    assert_eq!(listed(), 1, "the refresh's own");
+    core.take();
+
+    fake.wifi(DeviceState::Disconnected);
+    changed(&core, &net).await;
+    net.emit_link(&core).await.unwrap();
+    assert_eq!(json_of(&core.take()[0], 2)["device"], Value::Null);
+    assert_eq!(listed(), 2);
 }

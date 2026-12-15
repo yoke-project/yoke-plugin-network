@@ -819,6 +819,16 @@ impl NetworkBackend for NmBackend {
         Ok(out)
     }
 
+    /// Three calls, however many devices and access points there are.
+    async fn signal_of(&self, device: &str) -> Result<Option<u8>, NetworkError> {
+        let nm = zbus::Proxy::new(&self.conn, NM_BUS, NM_PATH, IFACE_NM).await?;
+        let path: OwnedObjectPath = nm.call("GetDeviceByIpIface", &(device,)).await?;
+        let active = get_property(&self.conn, NM_BUS, path.as_str(), IFACE_NM_WIFI, "ActiveAccessPoint").await?;
+        let Some(ap) = val_path(&active).filter(|p| p.as_str() != "/" && !p.as_str().is_empty()) else { return Ok(None) };
+        let strength = get_property(&self.conn, NM_BUS, ap.as_str(), IFACE_NM_AP, "Strength").await?;
+        Ok(Some(val_u8(&strength)))
+    }
+
     async fn request_scan(&self, device: Option<&str>) -> Result<(), NetworkError> {
         let conn = self.manager();
         let dev_path = match device {

@@ -562,6 +562,19 @@ struct Link {
     up: Option<Up>,
 }
 
+/// How long the device the host is on its network through is held without listing the devices again. What
+/// the manager says lets it go at once; this is for what it does not say, such as its own end.
+const PRIMARY_HELD: Duration = Duration::from_secs(30);
+
+/// The device the host is on its network through, as the devices last listed had it, so that a reading of
+/// the link does not list them all. `changes` counts what the manager said: a list begun before a change
+/// is not held after it.
+#[derive(Default)]
+struct Primary {
+    changes: u64,
+    held: Option<(Instant, Option<(String, bt::DeviceKind)>)>,
+}
+
 /// The link up through a device: since when, and the device's counters then, which the bytes of the
 /// connection are counted from. Up already at the unit's first reading, it is that reading's time, and the
 /// counters are counted from naught: the device's bytes since it came up.
@@ -602,6 +615,7 @@ pub struct Net {
     devices_flow: AtomicBool,
     scan_flows: AtomicBool,
     link: Mutex<Link>,
+    primary: Mutex<Primary>,
     link_flows: AtomicBool,
     counters: Counters,
     config: Config,
@@ -639,6 +653,7 @@ impl Net {
                 history_device: None,
                 up: None,
             }),
+            primary: Mutex::new(Primary::default()),
             link_flows: AtomicBool::new(false),
             counters,
             config,
@@ -672,27 +687,58 @@ impl Net {
         &self.config
     }
 
+    /// The devices, and the one the host is on its network through held for the readings of the link.
+    async fn list_devices(&self, b: &dyn NetworkBackend) -> Result<Vec<bt::Device>, NetworkError> {
+        let before = self.primary.lock().unwrap().changes;
+        let devices = b.list_devices().await?;
+        let mut p = self.primary.lock().unwrap();
+        if p.changes == before {
+            p.held = Some((Instant::now(), primary(&devices).map(|d| (d.name.clone(), d.kind))));
+        }
+        Ok(devices)
+    }
+
+    /// The device the host is on its network through: the one held, or from the devices listed anew.
+    async fn primary_device(&self, b: &dyn NetworkBackend) -> Option<(String, bt::DeviceKind)> {
+        if let Some((at, d)) = &self.primary.lock().unwrap().held {
+            if at.elapsed() < PRIMARY_HELD {
+                return d.clone();
+            }
+        }
+        let devices = self.list_devices(b).await.unwrap_or_default();
+        primary(&devices).map(|d| (d.name.clone(), d.kind))
+    }
+
+    /// Lets go of the device held: the next reading of the link lists the devices.
+    fn forget_primary(&self) {
+        let mut p = self.primary.lock().unwrap();
+        p.changes += 1;
+        p.held = None;
+    }
+
     /// Reads the link once: the device the host is on its network through, the signal of the access
     /// point it is joined to where it is Wi-Fi, and the bytes a second it received and sent since the
     /// last reading of that device on the same clock — none at the first, or after the device changed.
     /// Every reading is counted, whether or not it is emitted; the history's is folded into the history.
     async fn read_link(&self, for_history: bool) -> Value {
-        let devices = match &self.backend {
-            Ok(b) => b.list_devices().await.unwrap_or_default(),
-            Err(_) => vec![],
+        let d = match &self.backend {
+            Ok(b) => self.primary_device(b.as_ref()).await,
+            Err(_) => None,
         };
-        let d = primary(&devices);
-        let signal = match (d, &self.backend) {
-            (Some(d), Ok(b)) if d.kind == bt::DeviceKind::Wifi => b
-                .list_access_points(Some(&d.name))
-                .await
-                .ok()
-                .and_then(|aps| aps.iter().find(|a| a.in_use).map(|a| a.signal_pct)),
+        let signal = match (&d, &self.backend) {
+            (Some((name, bt::DeviceKind::Wifi)), Ok(b)) => match b.signal_of(name).await {
+                Ok(signal) => signal,
+                // The device may be gone: the next reading looks again.
+                Err(_) => {
+                    self.forget_primary();
+                    None
+                }
+            },
             _ => None,
         };
         let now = Instant::now();
         let at = now_ms();
-        let counted = d.and_then(|d| (self.counters)(&d.name).map(|(rx, tx)| (d.name.clone(), rx, tx)));
+        let counted = d.as_ref().and_then(|(name, _)| (self.counters)(name).map(|(rx, tx)| (name.clone(), rx, tx)));
         let mut guard = self.link.lock().unwrap();
         let link = &mut *guard;
         let base = if for_history { &mut link.history_last } else { &mut link.last };
@@ -732,8 +778,8 @@ impl Net {
             "schema": SCHEMA,
             "sequence": link.sequence,
             "at": at,
-            "device": d.map(|d| d.name.clone()),
-            "kind": d.map(|d| d.kind.as_str()),
+            "device": d.as_ref().map(|(name, _)| name),
+            "kind": d.as_ref().map(|(_, kind)| kind.as_str()),
             "signal_pct": signal,
             "rx_bytes_per_s": rates.map(|r| r.0),
             "tx_bytes_per_s": rates.map(|r| r.1),
@@ -744,11 +790,11 @@ impl Net {
         if for_history {
             // On no network: no point, and nothing dropped. Through another device: a history anew,
             // starting with this reading.
-            if let Some(d) = d {
-                if link.history.is_none() || link.history_device.as_deref() != Some(d.name.as_str()) {
+            if let Some((name, _)) = d {
+                if link.history.is_none() || link.history_device.as_deref() != Some(name.as_str()) {
                     let span_ms = self.config.history_seconds.saturating_mul(1000);
                     link.history = Some(History::new(link_series(), self.config.history_step_ms, span_ms));
-                    link.history_device = Some(d.name.clone());
+                    link.history_device = Some(name);
                 }
                 if let Some(h) = &mut link.history {
                     let values = [rates.map(|r| r.0 as f64), rates.map(|r| r.1 as f64)];
@@ -837,7 +883,8 @@ impl Net {
     /// sequence 1 and reports nothing: the Plugin did not see the host come onto its network.
     pub async fn refresh(&self, u: &impl Acts) -> Result<(), yoke_sdk::base::Error> {
         let Ok(b) = &self.backend else { return Ok(()) };
-        let Ok(devices) = b.list_devices().await else { return Ok(()) };
+        self.forget_primary();
+        let Ok(devices) = self.list_devices(b.as_ref()).await else { return Ok(()) };
         let mut first = Ok(());
         if let Some((record, moved)) = self.set(standing(&devices)) {
             if self.status_flows.load(Ordering::Relaxed) {

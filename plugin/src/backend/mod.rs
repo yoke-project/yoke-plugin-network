@@ -69,6 +69,12 @@ pub trait NetworkBackend: Send + Sync + 'static {
         &self,
         device: Option<&str>,
     ) -> Result<Vec<AccessPoint>, NetworkError>;
+    /// The signal of the access point a Wi-Fi device is joined to, in percent; none where it is joined to
+    /// none. Read on a clock: a backend that can ask for it alone does.
+    async fn signal_of(&self, device: &str) -> Result<Option<u8>, NetworkError> {
+        let aps = self.list_access_points(Some(device)).await?;
+        Ok(aps.iter().find(|a| a.in_use).map(|a| a.signal_pct))
+    }
     async fn request_scan(&self, device: Option<&str>) -> Result<(), NetworkError>;
 
     async fn connect_wifi(
